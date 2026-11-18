@@ -64,3 +64,7 @@ python -m unittest discover -s tests -p 'test_*.py'
 - Prior GSM8K reward audits found defective or ambiguous items. Do not interpret those historical MSE results as clean measurements of mathematical correctness.
 
 See [reproducibility notes](docs/REPRODUCIBILITY.md) and [earlier 4B protocol](harder_4b/PROTOCOL.md). No model checkpoints, optimizer states, raw generated completions, credentials, or cluster logs are committed.
+
+## GURU experiments
+
+The multi-domain Qwen3-4B training and evaluation pipeline, split manifests, verifier wrapper, and PBS scripts are documented in [guru_experiment/README.md](guru_experiment/README.md).
