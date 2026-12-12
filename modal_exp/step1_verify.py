@@ -110,12 +110,12 @@ poise_eval_image = (
             "pip install --no-cache-dir "
             "numpy==1.26.4 scikit-learn==1.9.0 joblib==1.5.3 "
             "transformers==4.57.1 tokenizers==0.22.1 "
-            "datasets pandas pyarrow>=19 requests tqdm huggingface-hub "
+            "datasets==3.6.0 pandas==2.2.3 pyarrow==19.0.1 requests tqdm huggingface-hub "
             "pylatexenc langdetect immutabledict nltk polars "
             "math-verify==0.9.0 latex2sympy2-extended==1.11.0 antlr4-python3-runtime==4.13.2 sympy"
         ),
         "pip install --no-cache-dir --no-deps -e /opt/poise",
-        "python -c 'import torch, vllm; print(\"POISE image torch=\", torch.__version__, \"vllm=\", vllm.__version__)'",
+        "python -c 'import torch, vllm, pyarrow, pandas, datasets; print(\"POISE image torch=\", torch.__version__, \"vllm=\", vllm.__version__, \"pyarrow=\", pyarrow.__version__)'",
     )
     .add_local_dir(str(REPO_ROOT / "modal_exp"), remote_path="/opt/repo/modal_exp", copy=True)
     .env({"PYTHONPATH": "/opt/repo"})
