@@ -110,15 +110,26 @@ poise_eval_image = (
             "pip install --no-cache-dir "
             "numpy==1.26.4 scikit-learn==1.9.0 joblib==1.5.3 "
             "transformers==4.57.1 tokenizers==0.22.1 "
+            "tensordict==0.9.1 torchdata==0.11.0 hydra-core==1.3.4 "
+            "'ray[default,cgraph]==2.56.1' accelerate codetiming dill psutil setproctitle openai peft "
             "datasets==3.6.0 pandas==2.2.3 pyarrow==19.0.1 requests tqdm huggingface-hub "
             "pylatexenc langdetect immutabledict nltk polars "
-            "math-verify==0.9.0 latex2sympy2-extended==1.11.0 antlr4-python3-runtime==4.13.2 sympy"
+            "math-verify==0.9.0 latex2sympy2-extended==1.11.0 sympy"
         ),
         "pip install --no-cache-dir --no-deps -e /opt/poise",
-        "python -c 'import torch, vllm, pyarrow, pandas, datasets; print(\"POISE image torch=\", torch.__version__, \"vllm=\", vllm.__version__, \"pyarrow=\", pyarrow.__version__)'",
+        "python -c 'import nltk; nltk.download(\"punkt_tab\", download_dir=\"/usr/local/share/nltk_data\"); nltk.download(\"punkt\", download_dir=\"/usr/local/share/nltk_data\")'",
+        (
+            "PYTHONPATH=/opt/poise/src:/opt/poise/vendor python -c '"
+            "import torch, vllm, pyarrow, pandas, datasets, tensordict, ray; "
+            "from poise.evaluation import response_metric; "
+            "from verl.utils.reward_score import default_compute_score, ifeval, zebra_puzzle, tablereason, supergpqa; "
+            "s = response_metric(default_compute_score(\"math__math_500\", \"\\\\boxed{42}\", \"42\")); "
+            "assert s == 1.0, s; "
+            "print(\"POISE image verified: torch=\", torch.__version__, \"vllm=\", vllm.__version__, \"pyarrow=\", pyarrow.__version__)'"
+        ),
     )
     .add_local_dir(str(REPO_ROOT / "modal_exp"), remote_path="/opt/repo/modal_exp", copy=True)
-    .env({"PYTHONPATH": "/opt/repo"})
+    .env({"PYTHONPATH": "/opt/repo", "NLTK_DATA": "/usr/local/share/nltk_data"})
 )
 
 
@@ -531,10 +542,10 @@ def eval_guru_shard(
 
 @app.function(
     image=poise_eval_image,
-    gpu="A100-80GB",
+    gpu="H100",
     cpu=4,
     memory=32768,
-    timeout=60 * 90,
+    timeout=60 * 180,
     volumes={"/vol": vol},
 )
 def eval_poise_benchmark(
@@ -543,6 +554,7 @@ def eval_poise_benchmark(
     method: str = "base",
 ) -> dict[str, Any]:
     """Run official holi-lab/POISE eval on one external benchmark (T=0.6, top-p=0.95, 8k cap)."""
+    import shutil
     import vllm
 
     vol.reload()
@@ -553,12 +565,86 @@ def eval_poise_benchmark(
     model_dir = f"/vol/models/qwen3_4b_{QWEN3_4B_REV[:12]}"
     stem = Path(benchmark_file).stem
     out_dir = Path(f"/vol/evals/poise_external/{method}/{stem}")
+    # If an earlier attempt was interrupted before saving responses, clear stale run.json so new settings apply cleanly
+    if out_dir.exists() and not (out_dir / benchmark_file).is_file():
+        shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
     data_file = f"/vol/poise_eval_data/offline_eval/{benchmark_file}"
     assert Path(data_file).is_file(), f"Missing prepared POISE eval parquet: {data_file}"
 
+    cmd = [
+        sys.executable,
+        "-m",
+        "poise.eval",
+        "--model",
+        model_dir,
+        "--data-files",
+        data_file,
+        "--n",
+        str(n_samples),
+        "--temperature",
+        "0.6",
+        "--top-p",
+        "0.95",
+        "--max-tokens",
+        "8192",
+        "--max-num-seqs",
+        "64",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--seed",
+        "1234",
+        "--score-workers",
+        "4",
+        "--output-dir",
+        str(out_dir),
+    ]
+    print(f"[poise-eval {stem}] vllm={vllm.__version__} Running: {' '.join(cmd)}", flush=True)
+    try:
+        subprocess.run(cmd, check=True)
+    finally:
+        vol.commit()
+
+    summary_path = out_dir / "summary.json"
+    summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
+    return {
+        "benchmark": stem,
+        "n_samples": n_samples,
+        "elapsed_s": time.monotonic() - t0,
+        "vllm_version": vllm.__version__,
+        "summary": summary,
+        "output_dir": str(out_dir),
+    }
+
+
+@app.function(
+    image=poise_eval_image,
+    cpu=4,
+    memory=16384,
+    timeout=60 * 30,
+    volumes={"/vol": vol},
+)
+def score_cached_poise_benchmark(
+    benchmark_file: str,
+    n_samples: int = 1,
+    method: str = "base",
+) -> dict[str, Any]:
+    """Score an already-generated POISE external parquet on CPU (zero GPU cost)."""
+    vol.reload()
+    os.environ["HF_HOME"] = "/tmp/hf_cache"
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["PYTHONPATH"] = "/opt/poise/src:/opt/poise/vendor"
+
+    model_dir = f"/vol/models/qwen3_4b_{QWEN3_4B_REV[:12]}"
+    stem = Path(benchmark_file).stem
+    out_dir = Path(f"/vol/evals/poise_external/{method}/{stem}")
+    cached_parquet = out_dir / benchmark_file
+    assert cached_parquet.is_file(), f"Missing cached generated parquet: {cached_parquet}"
+
+    t0 = time.monotonic()
+    data_file = f"/vol/poise_eval_data/offline_eval/{benchmark_file}"
     cmd = [
         sys.executable,
         "-m",
@@ -586,9 +672,11 @@ def eval_poise_benchmark(
         "--output-dir",
         str(out_dir),
     ]
-    print(f"[poise-eval {stem}] vllm={vllm.__version__} Running: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
-    vol.commit()
+    print(f"[poise-score-cpu {stem}] Resuming scoring from cached parquet: {cached_parquet}", flush=True)
+    try:
+        subprocess.run(cmd, check=True)
+    finally:
+        vol.commit()
 
     summary_path = out_dir / "summary.json"
     summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
@@ -596,10 +684,67 @@ def eval_poise_benchmark(
         "benchmark": stem,
         "n_samples": n_samples,
         "elapsed_s": time.monotonic() - t0,
-        "vllm_version": vllm.__version__,
+        "vllm_version": "0.11.0-cached-cpu",
         "summary": summary,
         "output_dir": str(out_dir),
     }
+
+
+@app.function(
+    image=prep_image,
+    cpu=2,
+    memory=4096,
+    timeout=60 * 5,
+    volumes={"/vol": vol},
+)
+def inspect_eval_cache(method: str = "base", num_guru_shards: int = 4) -> dict[str, Any]:
+    """Check which GURU shards and POISE benchmarks are already generated or scored on /vol."""
+    vol.reload()
+    test_path = Path("/vol/work/runs/guru_1p5b/prepared/test_4k.jsonl")
+    all_rows = [r for r in (json.loads(x) for x in test_path.open()) if r["domain"] != "science"]
+
+    cached_guru: dict[int, dict[str, Any]] = {}
+    for s in range(num_guru_shards):
+        expected = sum(1 for i in range(len(all_rows)) if i % num_guru_shards == s)
+        shard_file = Path(f"/vol/evals/guru_193/{method}/shards/shard_{s}.jsonl")
+        if shard_file.is_file():
+            n_lines = sum(1 for line in shard_file.open() if line.strip())
+            if n_lines == expected:
+                cached_guru[s] = {
+                    "shard_idx": s,
+                    "count": n_lines,
+                    "elapsed_s": 0.0,
+                    "shard_file": str(shard_file),
+                    "vllm_version": "0.17.1-cached",
+                }
+
+    poise_state: dict[str, dict[str, Any]] = {}
+    for fname, n_samples in POISE_EXTERNAL_BENCHMARKS:
+        stem = Path(fname).stem
+        out_dir = Path(f"/vol/evals/poise_external/{method}/{stem}")
+        summary_path = out_dir / "summary.json"
+        parquet_path = out_dir / fname
+        if summary_path.is_file():
+            summary = json.loads(summary_path.read_text())
+            if summary.get("error_count", 1) == 0:
+                poise_state[fname] = {
+                    "state": "scored",
+                    "result": {
+                        "benchmark": stem,
+                        "n_samples": n_samples,
+                        "elapsed_s": 0.0,
+                        "vllm_version": "0.11.0-cached",
+                        "summary": summary,
+                        "output_dir": str(out_dir),
+                    },
+                }
+                continue
+        if parquet_path.is_file() and parquet_path.stat().st_size > 1024:
+            poise_state[fname] = {"state": "generated_unscored"}
+        else:
+            poise_state[fname] = {"state": "missing"}
+
+    return {"cached_guru": cached_guru, "poise_state": poise_state}
 
 
 @app.function(
@@ -817,27 +962,46 @@ def main(
     if aime_handle is not None:
         aime_handle.get()
 
+    cache = inspect_eval_cache.remote(method="base", num_guru_shards=num_guru_shards)
+    cached_guru: dict[int, dict[str, Any]] = cache["cached_guru"]
+    poise_state: dict[str, dict[str, Any]] = cache["poise_state"]
+
+    missing_guru = [i for i in range(num_guru_shards) if i not in cached_guru]
     print(
-        f"=== [3/4] Launching {num_guru_shards} parallel GURU A100-40GB shards"
-        + (f" + {len(POISE_EXTERNAL_BENCHMARKS)} parallel POISE A100-80GB evals" if not skip_poise else "")
-        + " ===",
+        f"=== [3/4] Cache check: GURU cached={len(cached_guru)}/{num_guru_shards}, launching {len(missing_guru)} GPU shards ===",
         flush=True,
     )
-    guru_handles = [
-        eval_guru_shard.spawn(shard_idx=i, num_shards=num_guru_shards, method="base")
-        for i in range(num_guru_shards)
-    ]
-    poise_handles = (
-        [
-            eval_poise_benchmark.spawn(benchmark_file=fname, n_samples=n, method="base")
-            for fname, n in POISE_EXTERNAL_BENCHMARKS
-        ]
-        if not skip_poise
-        else []
-    )
+    guru_handles = {
+        i: eval_guru_shard.spawn(shard_idx=i, num_shards=num_guru_shards, method="base")
+        for i in missing_guru
+    }
 
-    shard_results = [h.get() for h in guru_handles]
-    poise_results = [h.get() for h in poise_handles]
+    poise_results_map: dict[str, dict[str, Any]] = {}
+    poise_handles: dict[str, Any] = {}
+    if not skip_poise:
+        for fname, n in POISE_EXTERNAL_BENCHMARKS:
+            st = poise_state[fname]
+            if st["state"] == "scored":
+                print(f"  [POISE cache] {fname}: already scored (skipping)", flush=True)
+                poise_results_map[fname] = st["result"]
+            elif st["state"] == "generated_unscored":
+                print(f"  [POISE cache] {fname}: parquet exists -> scoring on CPU (zero GPU cost)", flush=True)
+                poise_handles[fname] = score_cached_poise_benchmark.spawn(
+                    benchmark_file=fname, n_samples=n, method="base"
+                )
+            else:
+                print(f"  [POISE gpu]   {fname} (n={n}): launching H100 (max_num_seqs=64)", flush=True)
+                poise_handles[fname] = eval_poise_benchmark.spawn(
+                    benchmark_file=fname, n_samples=n, method="base"
+                )
+
+    for i, h in guru_handles.items():
+        cached_guru[i] = h.get()
+    shard_results = [cached_guru[i] for i in range(num_guru_shards)]
+
+    for fname, h in poise_handles.items():
+        poise_results_map[fname] = h.get()
+    poise_results = [poise_results_map[fname] for fname, _ in POISE_EXTERNAL_BENCHMARKS] if not skip_poise else []
 
     print("=== [4/4] Scoring 193 GURU completions in parallel & logging to W&B ===", flush=True)
     final = score_aggregate_and_log.remote(
