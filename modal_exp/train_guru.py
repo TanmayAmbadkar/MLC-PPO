@@ -1,4 +1,4 @@
-"""Lean single-GPU H100 RLVR trainer on Modal for MLC-PPO / Mean MCPO.
+"""Lean single-GPU H100/H200/B200 RLVR trainer on Modal for MLC-PPO / Mean MCPO.
 
 Supports all Step 3 reproduction arms and Step 4 fixes through ONE code path:
   --critic {mean_mcpo, final_head, l19_mlp, prompt_v0, poise_l19, batch_loo}
@@ -13,7 +13,6 @@ and full W&B logging into project `mlc-ppo-mcpo`.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -21,8 +20,6 @@ import random
 import shutil
 import statistics
 import subprocess
-import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -1237,7 +1234,7 @@ def train_guru_arm(
                             logits, comp, temperature=1.0, need_entropy=need_entropy, need_vosb=need_vosb
                         )
 
-                        # Opus Gate G2 Rule 1: check vLLM vs PyTorch sync on exact token IDs!
+                        # Verify vLLM-vs-PyTorch logprob sync on exact sampled token IDs
                         dlp = (old_lp - beh_lp).float()
                         all_abs_dlps.append(dlp.abs().squeeze(0).cpu())
                         all_ratio_devs.append(dlp.exp().sub(1.0).abs().squeeze(0).cpu())
@@ -1291,7 +1288,7 @@ def train_guru_arm(
 
                 fwd_s = time.monotonic() - t_fwd
 
-                # Strict sync guard (Opus Rule 1: fail loudly if vLLM weights ever go stale!)
+                # Strict sync guard: fail loudly if vLLM rollout weights drift from PyTorch
                 all_dev_t = torch.cat(all_ratio_devs)
                 all_dlp_t = torch.cat(all_abs_dlps)
                 q_dev = torch.quantile(all_dev_t, torch.tensor([0.5, 0.95, 0.99, 1.0])).tolist()
