@@ -958,6 +958,135 @@ def score_aggregate_and_log(
     }
 
 
+@app.function(
+    image=prep_image,
+    cpu=2,
+    memory=4096,
+    timeout=60 * 60 * 6,
+    volumes={"/vol": vol},
+)
+def run_eval_suite_remote(
+    eval_specs: str,
+    num_guru_shards: int = 4,
+    skip_poise: bool = False,
+    guru_gpu: str = "H200",
+    temperature: float = 0.0,
+    step: int = 0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Remote cloud orchestrator: fans out GURU-193 + POISE evals cleanly inside Modal (survives laptop sleep)."""
+    t_start = time.monotonic()
+    targets: list[tuple[str, str | None]] = []
+    for entry in eval_specs.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if "=" in entry:
+            m_name, a_path = entry.split("=", 1)
+            targets.append((m_name.strip(), a_path.strip() or None))
+        else:
+            targets.append((entry, None))
+
+    guru_fn = eval_guru_shard.with_options(gpu=guru_gpu)
+    all_guru_handles: dict[str, dict[int, Any]] = {}
+    all_cached_guru: dict[str, dict[int, dict[str, Any]]] = {}
+    all_poise_handles: dict[str, dict[str, Any]] = {}
+    all_poise_results: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for m_name, a_path in targets:
+        cache = inspect_eval_cache.remote(method=m_name, num_guru_shards=num_guru_shards)
+        cached_guru = cache["cached_guru"]
+        poise_state = cache["poise_state"]
+        all_cached_guru[m_name] = cached_guru
+        missing_guru = [i for i in range(num_guru_shards) if i not in cached_guru]
+        print(
+            f"=== [{m_name}] GURU cached={len(cached_guru)}/{num_guru_shards}, launching {len(missing_guru)} {guru_gpu} shards (T={temperature}) ===",
+            flush=True,
+        )
+        all_guru_handles[m_name] = {
+            i: guru_fn.spawn(
+                shard_idx=i,
+                num_shards=num_guru_shards,
+                method=m_name,
+                adapter_rel_path=a_path,
+                temperature=temperature,
+            )
+            for i in missing_guru
+        }
+
+        poise_res_map: dict[str, dict[str, Any]] = {}
+        poise_h_map: dict[str, Any] = {}
+        if not skip_poise:
+            for fname, n in POISE_EXTERNAL_BENCHMARKS:
+                st = poise_state[fname]
+                if st["state"] == "scored":
+                    poise_res_map[fname] = st["result"]
+                elif st["state"] == "generated_unscored":
+                    poise_h_map[fname] = score_cached_poise_benchmark.spawn(
+                        benchmark_file=fname, n_samples=n, method=m_name
+                    )
+                else:
+                    poise_h_map[fname] = eval_poise_benchmark.spawn(
+                        benchmark_file=fname, n_samples=n, method=m_name, adapter_rel_path=a_path
+                    )
+        all_poise_results[m_name] = poise_res_map
+        all_poise_handles[m_name] = poise_h_map
+
+    out_summary: dict[str, Any] = {}
+    for m_name, _ in targets:
+        for i, h in all_guru_handles[m_name].items():
+            all_cached_guru[m_name][i] = h.get()
+        shard_results = [all_cached_guru[m_name][i] for i in range(num_guru_shards)]
+
+        for fname, h in all_poise_handles[m_name].items():
+            all_poise_results[m_name][fname] = h.get()
+        poise_results = (
+            [all_poise_results[m_name][fname] for fname, _ in POISE_EXTERNAL_BENCHMARKS] if not skip_poise else []
+        )
+
+        final = score_aggregate_and_log.remote(
+            method=m_name,
+            shard_results=shard_results,
+            poise_results=poise_results,
+            prep_meta=None,
+            step=step,
+            seed=seed,
+        )
+        ov = final["guru_summary"]["overall"]
+        poise_compact = {
+            pr["benchmark"]: {
+                "score": round(100.0 * pr["summary"].get("macro_score", 0.0), 2),
+                "clip_rate": round(100.0 * pr["summary"].get("clip_rate", 0.0), 1),
+                "errors": pr["summary"].get("error_count", -1),
+            }
+            for pr in poise_results
+        }
+        out_summary[m_name] = {
+            "wandb_url": final["wandb_url"],
+            "guru_overall": ov,
+            "guru_domains": final["guru_summary"]["domains"],
+            "poise_external": poise_compact,
+        }
+        print(
+            f"\n=== FINISHED EVAL [{m_name}] ({time.monotonic() - t_start:.0f}s) ===\n"
+            f"  GURU-193: {ov['exact_success']}/{ov['scored']} ({100*ov['exact_acc']:.1f}% exact, "
+            f"{100*ov['mean_reward']:.1f}% rew, len={ov['mean_tokens']:.0f}, trunc={100*ov['truncation_rate']:.1f}%, "
+            f"loops={100*ov['loop_rate']:.1f}%, non_trunc_acc={100*ov['non_truncated_exact_acc']:.1f}%)\n"
+            f"  POISE:    {json.dumps(poise_compact)}\n"
+            f"  W&B:      {final['wandb_url']}",
+            flush=True,
+        )
+
+    # Save combined JSON summary to /vol for easy retrieval even if local client disconnects
+    vol.reload()
+    summary_file = Path(f"/vol/evals/suite_summary_{int(time.time())}.json")
+    summary_file.parent.mkdir(parents=True, exist_ok=True)
+    summary_file.write_text(json.dumps(out_summary, indent=2))
+    vol.commit()
+    print(f"\nSaved combined eval summary to {summary_file}", flush=True)
+    return out_summary
+
+
 @app.local_entrypoint()
 def main(
     num_guru_shards: int = 4,
@@ -967,6 +1096,7 @@ def main(
     temperature: float = 0.0,
     step: int = 0,
     seed: int = 42,
+    remote_orchestrator: bool = True,
 ) -> None:
     """Run Step 1 verification (default) or evaluate one/more LoRA checkpoints in parallel.
 
@@ -974,6 +1104,19 @@ def main(
     """
     t_start = time.monotonic()
     if eval_specs.strip():
+        if remote_orchestrator:
+            summary = run_eval_suite_remote.remote(
+                eval_specs=eval_specs,
+                num_guru_shards=num_guru_shards,
+                skip_poise=skip_poise,
+                guru_gpu=guru_gpu,
+                temperature=temperature,
+                step=step,
+                seed=seed,
+            )
+            print("\n================ COMBINED EVAL SUITE SUMMARY ================", flush=True)
+            print(json.dumps(summary, indent=2), flush=True)
+            return
         targets: list[tuple[str, str | None]] = []
         for entry in eval_specs.split(","):
             entry = entry.strip()

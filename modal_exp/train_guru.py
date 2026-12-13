@@ -115,6 +115,13 @@ verifier_image = (
     .env({"PYTHONPATH": "/opt/repo"})
 )
 
+# Lightweight cloud orchestrator image (survives laptop sleep when launched with --detach).
+orchestrator_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .add_local_dir(str(REPO_ROOT / "modal_exp"), remote_path="/opt/repo/modal_exp", copy=True)
+    .env({"PYTHONPATH": "/opt/repo"})
+)
+
 
 # ---------------------------------------------------------------------------
 # Pure helpers (unit-testable locally without GPU/Modal)
@@ -128,6 +135,7 @@ def critic_loss_variant(
     auxiliary_weight: float,
     reduction: str = "seq_mean",
     token_weights=None,
+    global_denom: float | None = None,
 ):
     """Compute critic BCE loss with selectable reduction: seq_mean (Tanmay 1/T), token_sum, or vosb_sum."""
     import torch
@@ -138,6 +146,9 @@ def critic_loss_variant(
         baseline = baseline.float().clamp(eps, 1.0 - eps)
         head_values = head_values.float().clamp(eps, 1.0 - eps)
         returns = returns.float()
+        if bool(((returns < -1e-5) | (returns > 1.0 + 1e-5)).any().item()):
+            raise ValueError(f"Critic BCE requires returns in [0, 1], got {returns.tolist()}")
+        returns = returns.clamp(0.0, 1.0)
         targets = returns.unsqueeze(-1).expand_as(baseline)
         head_targets = returns[:, None, None].expand_as(head_values)
 
@@ -150,13 +161,13 @@ def critic_loss_variant(
             main = ((per_token * w).sum(dim=1) / denom).mean()
             aux = ((head_loss * w).sum(dim=1) / denom).mean()
         elif reduction == "token_sum":
-            denom = w.sum().clamp_min(1.0)
+            denom = max(float(global_denom), 1.0) if global_denom is not None else w.sum().clamp_min(1.0)
             main = (per_token * w).sum() / denom
             aux = (head_loss * w).sum() / denom
         elif reduction == "vosb_sum":
             assert token_weights is not None, "vosb_sum requires per-token score-norm weights"
             tw = token_weights.float() * w
-            denom = tw.sum().clamp_min(1e-6)
+            denom = max(float(global_denom), 1e-6) if global_denom is not None else tw.sum().clamp_min(1e-6)
             main = (per_token * tw).sum() / denom
             aux = (head_loss * tw).sum() / denom
         else:
@@ -171,6 +182,33 @@ def compute_batch_loo_baselines(rewards: list[float]) -> list[float]:
         return [0.0] * n
     total = sum(rewards)
     return [(total - r) / (n - 1) for r in rewards]
+
+
+def compute_segment_explained_variance(rollouts: list[dict[str, Any]]) -> tuple[float, float, float]:
+    """Explained variance R^2 of V_t across early/mid/late thirds of each rollout in the batch."""
+    if len(rollouts) < 2:
+        return 0.0, 0.0, 0.0
+    rets = [float(ro["reward"]) for ro in rollouts]
+    mean_r = sum(rets) / len(rets)
+    var_r = sum((r - mean_r) ** 2 for r in rets) / len(rets)
+    if var_r < 1e-8:
+        return 0.0, 0.0, 0.0
+    seg_preds: list[list[float]] = [[], [], []]
+    for ro in rollouts:
+        b = ro["baseline"][0].detach().float()
+        t_len = int(b.shape[0])
+        c1 = max(1, t_len // 3)
+        c2 = max(c1, (2 * t_len) // 3)
+        seg_preds[0].append(float(b[:c1].mean().item()))
+        seg_preds[1].append(float(b[c1:c2].mean().item()) if c2 > c1 else float(b[c1 - 1].item()))
+        seg_preds[2].append(float(b[c2:].mean().item()) if t_len > c2 else float(b[-1].item()))
+    evs: list[float] = []
+    for preds in seg_preds:
+        res = [r - p for r, p in zip(rets, preds)]
+        mean_res = sum(res) / len(res)
+        var_res = sum((x - mean_res) ** 2 for x in res) / len(res)
+        evs.append(1.0 - (var_res / var_r))
+    return evs[0], evs[1], evs[2]
 
 
 def actor_surrogate_loss(ratio, advantages, mask, clip_eps: float, tis_weights=None):
@@ -788,6 +826,21 @@ def train_guru_arm(
     out_dir.mkdir(parents=True, exist_ok=True)
     latest_dir = out_dir / "latest"
 
+    # Skip booting model/vLLM if this run already finished its full token_budget!
+    if (out_dir / "final" / "adapter_config.json").is_file() and (latest_dir / "train_state.pt").is_file():
+        st_done = torch.load(latest_dir / "train_state.pt", map_location="cpu", weights_only=False)
+        if int(st_done.get("token_count", 0)) >= token_budget:
+            print(f"[train {run_name}] Already completed ({st_done['token_count']:,} >= {token_budget:,}); skipping!", flush=True)
+            return {
+                "run_name": run_name,
+                "critic": critic,
+                "gpu": gpu_label,
+                "steps": int(st_done.get("step", 0)),
+                "generated_tokens": int(st_done["token_count"]),
+                "final_adapter_rel_path": f"runs/{run_name}/final",
+                "skipped_already_done": True,
+            }
+
     # Match Tanmay's exact precision settings (bf16 autocast + no TF32 for tight logprob parity)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -1272,17 +1325,42 @@ def train_guru_arm(
                     for ro, bval in zip(rollouts, loo_b):
                         ro["baseline"] = torch.full((1, ro["length"]), float(bval), dtype=torch.float32, device=device)
 
+                tis_gt2_count = 0
+                tis_tok_count = 0
+                vosb_sum_w = 0.0
+                vosb_sum_w2 = 0.0
+                vosb_tok_count = 0
                 for ro in rollouts:
                     r_t = torch.tensor([[ro["reward"]]], dtype=torch.float32, device=device)
                     ro["advantages"] = (r_t - ro["baseline"]).detach()
+                    tis_raw = torch.exp(ro["old_log_probs"] - ro["behavior_log_probs"]).detach()
+                    m_ro = ro["mask"]
+                    tis_gt2_count += int((tis_raw[m_ro] > 2.0).sum().item())
+                    tis_tok_count += int(m_ro.sum().item())
+                    if ro["vosb_weights"] is not None:
+                        vw_m = ro["vosb_weights"].float()[m_ro.cpu()]
+                        vosb_sum_w += float(vw_m.sum().item())
+                        vosb_sum_w2 += float((vw_m * vw_m).sum().item())
+                        vosb_tok_count += int(vw_m.numel())
                     if tis_cap > 0.0:
-                        ro["tis_weights"] = torch.exp(ro["old_log_probs"] - ro["behavior_log_probs"]).clamp(max=tis_cap).detach()
+                        ro["tis_weights"] = tis_raw.clamp(max=tis_cap)
                     else:
                         ro["tis_weights"] = None
 
+                sync_tis_frac_gt2 = tis_gt2_count / max(1, tis_tok_count)
+                vosb_ess_ratio = (
+                    ((vosb_sum_w * vosb_sum_w) / max(vosb_sum_w2, 1e-12)) / max(1, vosb_tok_count)
+                    if vosb_tok_count > 0
+                    else 0.0
+                )
+                ev_early, ev_mid, ev_late = compute_segment_explained_variance(rollouts)
+
                 # E. Critic update (detached rollout-time features; advantages stay frozen)
                 t_upd = time.monotonic()
-                critic_loss_val = 0.0
+                critic_loss_sum = 0.0
+                critic_mb_count = 0
+                bf16_sat_count = 0
+                bf16_total_count = 0
                 if critic_net is not None:
                     critic_net.train()
                     for _ in range(critic_epochs):
@@ -1290,37 +1368,55 @@ def train_guru_arm(
                             mb = rollouts[mb_start : mb_start + mini_batch_size]
                             critic_optimizer.zero_grad(set_to_none=True)
                             mb_loss_acc = 0.0
-                            mb_total_w = sum(
-                                (float(ro["vosb_weights"].sum().item()) if critic_reduction == "vosb_sum" else float(ro["length"]))
-                                for ro in mb
-                            ) if (critic != "prompt_v0" and critic_reduction in {"token_sum", "vosb_sum"}) else float(len(mb))
+                            if critic != "prompt_v0" and critic_reduction == "vosb_sum":
+                                mb_total_w = sum(
+                                    float((ro["vosb_weights"].float() * ro["mask"].cpu().float()).sum().item())
+                                    for ro in mb
+                                )
+                            elif critic != "prompt_v0" and critic_reduction == "token_sum":
+                                mb_total_w = sum(float(ro["mask"].sum().item()) for ro in mb)
+                            else:
+                                mb_total_w = float(len(mb))
                             for ro in mb:
                                 feats = [f.to(device) for f in ro["critic_features"]]
                                 b_pred, hv_pred, _ = critic_net(feats)
+                                bf16_sat_count += int(((hv_pred <= 1e-4) | (hv_pred >= 1.0 - 1e-4)).sum().item())
+                                bf16_total_count += int(hv_pred.numel())
                                 ret_t = torch.tensor([ro["reward"]], dtype=torch.float32, device=device)
                                 if critic == "prompt_v0":
                                     c_mask = torch.ones((1, 1), dtype=torch.bool, device=device)
                                     c_red = "seq_mean"
                                     c_w = 1.0 / len(mb)
                                     tw = None
+                                    g_denom = None
                                 else:
                                     c_mask = ro["mask"]
                                     c_red = critic_reduction
                                     tw = ro["vosb_weights"].to(device) if ro["vosb_weights"] is not None else None
                                     if c_red == "seq_mean":
                                         c_w = 1.0 / len(mb)
-                                    elif c_red == "vosb_sum":
-                                        c_w = float(tw.sum().item()) / max(mb_total_w, 1e-6)
+                                        g_denom = None
                                     else:
-                                        c_w = float(ro["length"]) / max(mb_total_w, 1.0)
+                                        c_w = 1.0
+                                        g_denom = mb_total_w
                                 loss_v = critic_loss_variant(
-                                    b_pred, hv_pred, ret_t, c_mask, critic_aux_weight, reduction=c_red, token_weights=tw
+                                    b_pred,
+                                    hv_pred,
+                                    ret_t,
+                                    c_mask,
+                                    critic_aux_weight,
+                                    reduction=c_red,
+                                    token_weights=tw,
+                                    global_denom=g_denom,
                                 )
                                 (c_w * loss_v).backward()
                                 mb_loss_acc += c_w * float(loss_v.item())
                             clip_grad_norm_(critic_net.parameters(), 1.0, error_if_nonfinite=True)
                             critic_optimizer.step()
-                            critic_loss_val = mb_loss_acc
+                            critic_loss_sum += mb_loss_acc
+                            critic_mb_count += 1
+                critic_loss_val = critic_loss_sum / max(1, critic_mb_count)
+                critic_bf16_sat_frac = bf16_sat_count / max(1, bf16_total_count)
 
                 # Free CPU critic features right after critic step
                 for ro in rollouts:
@@ -1328,13 +1424,13 @@ def train_guru_arm(
 
                 # F. Actor PPO update (mini-batch loop: 1 update/step at bs=8, 4 updates/step at bs=32/mb=8)
                 model.train()
-                actor_loss_val = 0.0
+                actor_loss_sum = 0.0
                 total_actions = sum(ro["length"] for ro in rollouts)
-                clipped_tokens = 0
+                clipped_tokens_total = 0
                 init_ratio_max_err = 0.0
+                pre_clip_gnorms: list[float] = []
 
                 for epoch in range(ppo_epochs):
-                    clipped_tokens = 0
                     actor_loss_epoch = 0.0
                     for mb_start in range(0, len(rollouts), mini_batch_size):
                         mb = rollouts[mb_start : mb_start + mini_batch_size]
@@ -1351,7 +1447,7 @@ def train_guru_arm(
                             logits = out.logits[:, start : start + ro["length"]]
                             new_lp, _, _ = sequence_log_probs_and_stats(logits, ro["completions"], temperature=1.0)
                             ratio = torch.exp(new_lp - ro["old_log_probs"])
-                            clipped_tokens += int(((ratio[ro["mask"]] - 1.0).abs() > clip_epsilon).sum().item())
+                            clipped_tokens_total += int(((ratio[ro["mask"]] - 1.0).abs() > clip_epsilon).sum().item())
                             if epoch == 0 and mb_start == 0:
                                 err = float((ratio[ro["mask"]] - 1.0).abs().max().item())
                                 init_ratio_max_err = max(init_ratio_max_err, err)
@@ -1360,9 +1456,13 @@ def train_guru_arm(
                             ppo_l = actor_surrogate_loss(ratio, ro["advantages"], ro["mask"], clip_epsilon, tis_weights=ro["tis_weights"])
                             (w * ppo_l).backward()
                             actor_loss_epoch += (w / (len(rollouts) / mini_batch_size)) * float(ppo_l.item())
-                        clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
+                        gnorm = float(clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True).item())
+                        pre_clip_gnorms.append(gnorm)
                         policy_optimizer.step()
-                    actor_loss_val = actor_loss_epoch
+                    actor_loss_sum += actor_loss_epoch
+                actor_loss_val = actor_loss_sum / max(1, ppo_epochs)
+                actor_pre_clip_gnorm = sum(pre_clip_gnorms) / max(1, len(pre_clip_gnorms))
+                actor_grad_clip_hit_frac = sum(1 for g in pre_clip_gnorms if g > 1.0) / max(1, len(pre_clip_gnorms))
 
                 upd_s = time.monotonic() - t_upd
                 step_s = time.monotonic() - t_step
@@ -1374,7 +1474,7 @@ def train_guru_arm(
                 mean_disagreement = sum(ro["disagreement"] * ro["length"] for ro in rollouts) / max(1, total_actions)
                 trunc_rate = sum(1 for ro in rollouts if ro["finish_reason"] == "length") / len(rollouts)
                 loop_rate = sum(1 for ro in rollouts if ro["is_loop"]) / len(rollouts)
-                clip_frac = clipped_tokens / max(1, total_actions)
+                clip_frac = clipped_tokens_total / max(1, total_actions * ppo_epochs)
                 elapsed_total = time.monotonic() - t_train_start
                 session_tokens = token_count - start_tokens
                 tok_per_s = session_tokens / max(elapsed_total, 1e-6)
@@ -1393,11 +1493,19 @@ def train_guru_arm(
                     "train/truncation_rate": trunc_rate,
                     "train/loop_rate": loop_rate,
                     "train/mean_length": total_actions / len(rollouts),
+                    "actor/pre_clip_grad_norm": actor_pre_clip_gnorm,
+                    "actor/grad_clip_hit_frac": actor_grad_clip_hit_frac,
+                    "critic/bf16_sat_frac": critic_bf16_sat_frac,
+                    "critic/ev_early": ev_early,
+                    "critic/ev_mid": ev_mid,
+                    "critic/ev_late": ev_late,
+                    "vosb/ess_ratio": vosb_ess_ratio,
                     "verify/error_rate": verify_err_rate,
                     "sync/init_ratio_max_err": init_ratio_max_err,
                     "sync/vllm_median_ratio_dev": sync_median_dev,
                     "sync/vllm_p95_ratio_dev": sync_p95_dev,
                     "sync/vllm_frac_above_clip": sync_frac_above_clip,
+                    "sync/tis_frac_gt2": sync_tis_frac_gt2,
                     "sync/vllm_mean_abs_dlp": sync_mean_dlp,
                     "sync/vllm_max_abs_dlp": sync_max_dlp,
                     "perf/step_s": step_s,
@@ -1474,6 +1582,98 @@ def train_guru_arm(
     }
 
 
+@app.function(
+    image=orchestrator_image,
+    cpu=2,
+    memory=4096,
+    timeout=60 * 60 * 8,
+    volumes={"/vol": vol},
+)
+def run_step4_remote(
+    token_budget: int = 10_000_000,
+    gpu: str = "B200",
+    spec_method: str = "eagle3",
+    run_evals: bool = True,
+    eval_gpu: str = "H200",
+) -> dict[str, Any]:
+    """Remote cloud orchestrator for Step 4: fans out all 5 B200 training arms AND chains H200 evals (laptop-close safe!)."""
+    t0 = time.monotonic()
+    fn_gpu = train_guru_arm.with_options(gpu=gpu)
+    # (run_name, eval_method_name, critic, critic_reduction, seed)
+    arms = [
+        ("step4_mean_mcpo_10m_bs32_s43", "step4_mean_mcpo_bs32_s43", "mean_mcpo", "seq_mean", 43),
+        ("step4_prompt_v0_10m_bs32_s43", "step4_prompt_v0_bs32_s43", "prompt_v0", "seq_mean", 43),
+        ("step4_batch_loo_10m_bs32_s42", "step4_batch_loo_bs32_s42", "batch_loo", "seq_mean", 42),
+        ("step4_mean_mcpo_tokensum_10m_bs32_s42", "step4_mean_mcpo_tokensum_bs32_s42", "mean_mcpo", "token_sum", 42),
+        ("step4_mean_mcpo_vosb_10m_bs32_s42", "step4_mean_mcpo_vosb_bs32_s42", "mean_mcpo", "vosb_sum", 42),
+    ]
+    print(f"=== [Step 4 Cloud Orchestrator] Launching {len(arms)} arms in parallel on {gpu} (spec={spec_method}) ===", flush=True)
+    handles: dict[str, Any] = {}
+    for rname, _, c_arm, c_red, arm_seed in arms:
+        print(f"  -> {rname} (critic={c_arm}, red={c_red}, seed={arm_seed}, bs=32/mb=8, budget={token_budget:,})", flush=True)
+        handles[rname] = fn_gpu.spawn(
+            run_name=rname,
+            critic=c_arm,
+            token_budget=token_budget,
+            batch_size=32,
+            mini_batch_size=8,
+            critic_reduction=c_red,
+            tis_cap=0.0,
+            seed=arm_seed,
+            save_every_tokens=1_000_000,
+            milestone_tokens=5_000_000,
+            spec_method=spec_method,
+            gpu_label=gpu,
+            wandb_group="step4-main",
+        )
+
+    train_results: dict[str, Any] = {}
+    for rname, h in handles.items():
+        train_results[rname] = h.get()
+        print(f"\n=== FINISHED TRAIN [{rname}] ({time.monotonic() - t0:.0f}s) ===", flush=True)
+        print(json.dumps(train_results[rname], indent=2), flush=True)
+
+    vol.reload()
+    train_summary_path = Path("/vol/runs/step4_train_summary.json")
+    train_summary_path.parent.mkdir(parents=True, exist_ok=True)
+    train_summary_path.write_text(json.dumps(train_results, indent=2))
+    vol.commit()
+    print(f"\nSaved Step 4 training summary to {train_summary_path}", flush=True)
+
+    eval_results: dict[str, Any] = {}
+    if run_evals:
+        print(f"\n=== [Step 4 Cloud Orchestrator] Chaining parallel {eval_gpu} evals (GURU-193 + 6 POISE external) ===", flush=True)
+        eval_fn = modal.Function.from_name("mlc-ppo-step1-verify", "run_eval_suite_remote")
+        specs_by_seed: dict[int, list[str]] = {}
+        for rname, ename, _, _, arm_seed in arms:
+            specs_by_seed.setdefault(arm_seed, []).append(f"{ename}=runs/{rname}/final")
+        eval_handles = {
+            s: eval_fn.spawn(
+                eval_specs=",".join(spec_list),
+                num_guru_shards=4,
+                skip_poise=False,
+                guru_gpu=eval_gpu,
+                temperature=0.0,
+                step=token_budget,
+                seed=s,
+            )
+            for s, spec_list in specs_by_seed.items()
+        }
+        for s, eh in eval_handles.items():
+            sub_res = eh.get()
+            eval_results.update(sub_res)
+            print(f"\n=== FINISHED EVAL SUITE (seed={s}) ===", flush=True)
+
+        vol.reload()
+        eval_summary_path = Path("/vol/evals/step4_eval_summary.json")
+        eval_summary_path.parent.mkdir(parents=True, exist_ok=True)
+        eval_summary_path.write_text(json.dumps(eval_results, indent=2))
+        vol.commit()
+        print(f"\nSaved Step 4 combined eval summary to {eval_summary_path}", flush=True)
+
+    return {"train": train_results, "eval": eval_results, "elapsed_s": round(time.monotonic() - t0, 1)}
+
+
 @app.local_entrypoint()
 def main(
     mode: str = "pilot",
@@ -1497,6 +1697,17 @@ def main(
     if mode == "bench_b200_eagle3":
         bench_res = benchmark_eagle3_b200.remote(batch_size=32)
         print("\n=== B200 + EAGLE-3 BENCHMARK ===", json.dumps(bench_res, indent=2), flush=True)
+        return
+
+    if mode == "step4":
+        out = run_step4_remote.remote(
+            token_budget=token_budget,
+            gpu=gpu,
+            spec_method=spec_method,
+            run_evals=True,
+            eval_gpu="H200",
+        )
+        print("\n=== ALL STEP 4 TRAINING + EVALS COMPLETE ===", json.dumps(out, indent=2), flush=True)
         return
 
     if mode == "step3":
