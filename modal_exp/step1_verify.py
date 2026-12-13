@@ -542,7 +542,7 @@ def eval_guru_shard(
 
 @app.function(
     image=poise_eval_image,
-    gpu="H100",
+    gpu="H200",
     cpu=4,
     memory=32768,
     timeout=60 * 180,
@@ -552,6 +552,7 @@ def eval_poise_benchmark(
     benchmark_file: str,
     n_samples: int = 1,
     method: str = "base",
+    adapter_rel_path: str | None = None,
 ) -> dict[str, Any]:
     """Run official holi-lab/POISE eval on one external benchmark (T=0.6, top-p=0.95, 8k cap)."""
     import shutil
@@ -563,6 +564,23 @@ def eval_poise_benchmark(
     os.environ["PYTHONPATH"] = "/opt/poise/src:/opt/poise/vendor"
 
     model_dir = f"/vol/models/qwen3_4b_{QWEN3_4B_REV[:12]}"
+    if adapter_rel_path:
+        import torch
+        from peft import PeftModel
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        merged_dir = Path(f"/tmp/merged_{method}")
+        if merged_dir.exists():
+            shutil.rmtree(merged_dir)
+        adapter_full = f"/vol/{adapter_rel_path}"
+        print(f"[poise-eval] Merging LoRA {adapter_full} into {merged_dir}...", flush=True)
+        base_m = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True)
+        merged = PeftModel.from_pretrained(base_m, adapter_full).merge_and_unload()
+        merged.save_pretrained(merged_dir)
+        AutoTokenizer.from_pretrained(model_dir).save_pretrained(merged_dir)
+        del merged, base_m
+        model_dir = str(merged_dir)
+
     stem = Path(benchmark_file).stem
     out_dir = Path(f"/vol/evals/poise_external/{method}/{stem}")
     # If an earlier attempt was interrupted before saving responses, clear stale run.json so new settings apply cleanly
@@ -944,91 +962,136 @@ def score_aggregate_and_log(
 def main(
     num_guru_shards: int = 4,
     skip_poise: bool = False,
+    eval_specs: str = "",
+    guru_gpu: str = "H200",
+    temperature: float = 0.0,
+    step: int = 0,
+    seed: int = 42,
 ) -> None:
-    """Run full Step 1 verification in parallel."""
+    """Run Step 1 verification (default) or evaluate one/more LoRA checkpoints in parallel.
+
+    Pass `--eval-specs "name1=runs/.../final,name2=runs/.../final"` to evaluate trained checkpoints.
+    """
     t_start = time.monotonic()
-    print("=== [1/4] Preparing GURU splits + caching Qwen3-4B & POISE parquets ===", flush=True)
-    prep = prepare_guru_and_cache.remote(download_poise_eval=not skip_poise)
-    print(
-        f"Prepared: train={prep['train_count']} (sha={prep['train_ids_sha256']}), "
-        f"test_noscience={prep['test_noscience_count']} (sha={prep['test_ids_sha256']})",
-        flush=True,
-    )
-
-    print("=== [2/4] Smoke-testing isolated gVisor GURU verifier (+ POISE AIME prep in parallel) ===", flush=True)
-    smoke_handle = smoke_test_verifier.spawn()
-    aime_handle = prepare_poise_aime.spawn() if not skip_poise else None
-    smoke_handle.get()
-    if aime_handle is not None:
-        aime_handle.get()
-
-    cache = inspect_eval_cache.remote(method="base", num_guru_shards=num_guru_shards)
-    cached_guru: dict[int, dict[str, Any]] = cache["cached_guru"]
-    poise_state: dict[str, dict[str, Any]] = cache["poise_state"]
-
-    missing_guru = [i for i in range(num_guru_shards) if i not in cached_guru]
-    print(
-        f"=== [3/4] Cache check: GURU cached={len(cached_guru)}/{num_guru_shards}, launching {len(missing_guru)} GPU shards ===",
-        flush=True,
-    )
-    guru_handles = {
-        i: eval_guru_shard.spawn(shard_idx=i, num_shards=num_guru_shards, method="base")
-        for i in missing_guru
-    }
-
-    poise_results_map: dict[str, dict[str, Any]] = {}
-    poise_handles: dict[str, Any] = {}
-    if not skip_poise:
-        for fname, n in POISE_EXTERNAL_BENCHMARKS:
-            st = poise_state[fname]
-            if st["state"] == "scored":
-                print(f"  [POISE cache] {fname}: already scored (skipping)", flush=True)
-                poise_results_map[fname] = st["result"]
-            elif st["state"] == "generated_unscored":
-                print(f"  [POISE cache] {fname}: parquet exists -> scoring on CPU (zero GPU cost)", flush=True)
-                poise_handles[fname] = score_cached_poise_benchmark.spawn(
-                    benchmark_file=fname, n_samples=n, method="base"
-                )
+    if eval_specs.strip():
+        targets: list[tuple[str, str | None]] = []
+        for entry in eval_specs.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            if "=" in entry:
+                m_name, a_path = entry.split("=", 1)
+                targets.append((m_name.strip(), a_path.strip() or None))
             else:
-                print(f"  [POISE gpu]   {fname} (n={n}): launching H100 (max_num_seqs=64)", flush=True)
-                poise_handles[fname] = eval_poise_benchmark.spawn(
-                    benchmark_file=fname, n_samples=n, method="base"
+                targets.append((entry, None))
+        prep = None
+    else:
+        targets = [("base", None)]
+        print("=== [1/4] Preparing GURU splits + caching Qwen3-4B & POISE parquets ===", flush=True)
+        prep = prepare_guru_and_cache.remote(download_poise_eval=not skip_poise)
+        print(
+            f"Prepared: train={prep['train_count']} (sha={prep['train_ids_sha256']}), "
+            f"test_noscience={prep['test_noscience_count']} (sha={prep['test_ids_sha256']})",
+            flush=True,
+        )
+        print("=== [2/4] Smoke-testing isolated gVisor GURU verifier (+ POISE AIME prep in parallel) ===", flush=True)
+        smoke_handle = smoke_test_verifier.spawn()
+        aime_handle = prepare_poise_aime.spawn() if not skip_poise else None
+        smoke_handle.get()
+        if aime_handle is not None:
+            aime_handle.get()
+
+    guru_fn = eval_guru_shard.with_options(gpu=guru_gpu)
+    all_guru_handles: dict[str, dict[int, Any]] = {}
+    all_cached_guru: dict[str, dict[int, dict[str, Any]]] = {}
+    all_poise_handles: dict[str, dict[str, Any]] = {}
+    all_poise_results: dict[str, dict[str, dict[str, Any]]] = {}
+
+    # Spawn ALL missing GURU shards + POISE benchmarks across ALL target checkpoints in parallel!
+    for m_name, a_path in targets:
+        cache = inspect_eval_cache.remote(method=m_name, num_guru_shards=num_guru_shards)
+        cached_guru = cache["cached_guru"]
+        poise_state = cache["poise_state"]
+        all_cached_guru[m_name] = cached_guru
+        missing_guru = [i for i in range(num_guru_shards) if i not in cached_guru]
+        print(
+            f"=== [{m_name}] GURU cached={len(cached_guru)}/{num_guru_shards}, launching {len(missing_guru)} {guru_gpu} shards (T={temperature}) ===",
+            flush=True,
+        )
+        all_guru_handles[m_name] = {
+            i: guru_fn.spawn(
+                shard_idx=i,
+                num_shards=num_guru_shards,
+                method=m_name,
+                adapter_rel_path=a_path,
+                temperature=temperature,
+            )
+            for i in missing_guru
+        }
+
+        poise_res_map: dict[str, dict[str, Any]] = {}
+        poise_h_map: dict[str, Any] = {}
+        if not skip_poise:
+            for fname, n in POISE_EXTERNAL_BENCHMARKS:
+                st = poise_state[fname]
+                if st["state"] == "scored":
+                    print(f"  [{m_name} POISE cache] {fname}: already scored", flush=True)
+                    poise_res_map[fname] = st["result"]
+                elif st["state"] == "generated_unscored":
+                    print(f"  [{m_name} POISE cpu]   {fname}: scoring cached parquet", flush=True)
+                    poise_h_map[fname] = score_cached_poise_benchmark.spawn(
+                        benchmark_file=fname, n_samples=n, method=m_name
+                    )
+                else:
+                    print(f"  [{m_name} POISE H200]  {fname} (n={n}): launching", flush=True)
+                    poise_h_map[fname] = eval_poise_benchmark.spawn(
+                        benchmark_file=fname, n_samples=n, method=m_name, adapter_rel_path=a_path
+                    )
+        all_poise_results[m_name] = poise_res_map
+        all_poise_handles[m_name] = poise_h_map
+
+    # Gather & score each checkpoint as its shards finish
+    for m_name, _ in targets:
+        for i, h in all_guru_handles[m_name].items():
+            all_cached_guru[m_name][i] = h.get()
+        shard_results = [all_cached_guru[m_name][i] for i in range(num_guru_shards)]
+
+        for fname, h in all_poise_handles[m_name].items():
+            all_poise_results[m_name][fname] = h.get()
+        poise_results = (
+            [all_poise_results[m_name][fname] for fname, _ in POISE_EXTERNAL_BENCHMARKS] if not skip_poise else []
+        )
+
+        print(f"=== Scoring 193 GURU completions & logging to W&B for [{m_name}] ===", flush=True)
+        final = score_aggregate_and_log.remote(
+            method=m_name,
+            shard_results=shard_results,
+            poise_results=poise_results,
+            prep_meta=prep,
+            step=step,
+            seed=seed,
+        )
+        ov = final["guru_summary"]["overall"]
+        print(f"\n================ EVAL SUMMARY: {m_name} ================", flush=True)
+        print(f"Wall time: {time.monotonic() - t_start:.1f}s | W&B: {final['wandb_url']}", flush=True)
+        print(
+            f"GURU-193:  {ov['exact_success']}/{ov['scored']} ({100 * ov['exact_acc']:.1f}% exact, "
+            f"{100 * ov['mean_reward']:.1f}% mean reward, errors={ov['errors']})",
+            flush=True,
+        )
+        print(
+            f"Q4 Stats:  mean_toks={ov['mean_tokens']:.0f} (median={ov['median_tokens']:.0f}, p90={ov['p90_tokens']:.0f}), "
+            f"trunc={100 * ov['truncation_rate']:.1f}%, loops={100 * ov['loop_rate']:.1f}%, "
+            f"non_trunc_acc={100 * ov['non_truncated_exact_acc']:.1f}%",
+            flush=True,
+        )
+        print("Per-domain:", json.dumps(final["guru_summary"]["domains"], indent=2), flush=True)
+        if poise_results:
+            print("POISE external:", flush=True)
+            for pr in poise_results:
+                s = pr["summary"]
+                print(
+                    f"  {pr['benchmark']} (n={pr['n_samples']}, {pr['elapsed_s']:.0f}s): "
+                    f"score={100 * s.get('macro_score', 0.0):.2f}%, clip={100 * s.get('clip_rate', 0.0):.1f}%, err={s.get('error_count')}",
+                    flush=True,
                 )
-
-    for i, h in guru_handles.items():
-        cached_guru[i] = h.get()
-    shard_results = [cached_guru[i] for i in range(num_guru_shards)]
-
-    for fname, h in poise_handles.items():
-        poise_results_map[fname] = h.get()
-    poise_results = [poise_results_map[fname] for fname, _ in POISE_EXTERNAL_BENCHMARKS] if not skip_poise else []
-
-    print("=== [4/4] Scoring 193 GURU completions in parallel & logging to W&B ===", flush=True)
-    final = score_aggregate_and_log.remote(
-        method="base",
-        shard_results=shard_results,
-        poise_results=poise_results,
-        prep_meta=prep,
-        step=0,
-        seed=42,
-    )
-    ov = final["guru_summary"]["overall"]
-    print("\n================ STEP 1 VERIFICATION SUMMARY ================", flush=True)
-    print(f"Wall time: {time.monotonic() - t_start:.1f}s", flush=True)
-    print(f"W&B Run:   {final['wandb_url']}", flush=True)
-    print(
-        f"GURU-193:  {ov['exact_success']}/{ov['scored']} ({100 * ov['exact_acc']:.1f}% exact, "
-        f"{100 * ov['mean_reward']:.1f}% mean reward, errors={ov['errors']})",
-        flush=True,
-    )
-    print(
-        f"Q4 Stats:  mean_toks={ov['mean_tokens']:.0f} (median={ov['median_tokens']:.0f}, p90={ov['p90_tokens']:.0f}), "
-        f"trunc={100 * ov['truncation_rate']:.1f}%, loops={100 * ov['loop_rate']:.1f}%, "
-        f"non_trunc_acc={100 * ov['non_truncated_exact_acc']:.1f}%",
-        flush=True,
-    )
-    print("Per-domain:", json.dumps(final["guru_summary"]["domains"], indent=2), flush=True)
-    if poise_results:
-        print("\nPOISE external evals:", flush=True)
-        for pr in poise_results:
-            print(f"  {pr['benchmark']} (n={pr['n_samples']}, {pr['elapsed_s']:.0f}s): {pr['summary']}", flush=True)
