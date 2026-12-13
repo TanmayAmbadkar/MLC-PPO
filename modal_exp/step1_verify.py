@@ -517,7 +517,7 @@ def eval_guru_shard(
                     "completion_tokens": len(tok_ids),
                     "finish_reason": o.finish_reason,
                     "has_alt_eos_151643": 151643 in tok_ids,
-                    "is_loop": detect_repetition_loop(tok_ids),
+                    "is_loop": detect_repetition_loop(tok_ids, finish_reason=o.finish_reason),
                     "completion": completion,
                 }
                 records.append(rec)

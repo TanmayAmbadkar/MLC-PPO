@@ -35,22 +35,20 @@ POISE_EXTERNAL_BENCHMARKS: list[tuple[str, int]] = [
 def detect_repetition_loop(
     token_ids: list[int],
     *,
-    ngram: int = 20,
-    min_repeats: int = 3,
-    tail_window: int = 4096,
+    finish_reason: str = "length",
+    ngram: int = 32,
+    distinct_ratio_threshold: float = 0.30,
+    tail_window: int = 2048,
 ) -> bool:
-    """Flag repetitive n-gram loops at stride 1 (catches loops of any period)."""
-    if len(token_ids) < ngram * min_repeats:
+    """Flag degenerate repetition loops: truncated AND low distinct 32-gram ratio in tail."""
+    if finish_reason != "length":
         return False
     window = token_ids[-tail_window:] if len(token_ids) > tail_window else token_ids
-    counts: dict[tuple[int, ...], int] = {}
-    for i in range(0, len(window) - ngram + 1):
-        gram = tuple(window[i : i + ngram])
-        c = counts.get(gram, 0) + 1
-        if c >= min_repeats:
-            return True
-        counts[gram] = c
-    return False
+    total = len(window) - ngram + 1
+    if total <= 0:
+        return False
+    distinct = len({tuple(window[i : i + ngram]) for i in range(total)})
+    return (distinct / total) < distinct_ratio_threshold
 
 
 def percentile(values: list[int | float], q: float) -> float:
