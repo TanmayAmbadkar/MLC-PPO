@@ -41,16 +41,19 @@ from modal_exp.common import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 QWEN3_DRAFT_MODEL = "Qwen/Qwen3-0.6B"
+QWEN3_EAGLE3_MODEL = "AngelSlim/Qwen3-4B_eagle3"
+GPU_HOURLY_USD = {"H100": 4.29, "H200": 4.54, "B200": 6.25}
 
 app = modal.App("mlc-ppo-train-guru")
 vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 wandb_secret = modal.Secret.from_name("wandb-secret")
 hf_secret = modal.Secret.from_name("huggingface-secret")
 
-# Unified H100 training image: vLLM 0.17.1 (torch 2.10 + transformers 4.57.6) + PEFT + W&B + POISE core/estimator.
+# Unified H100/H200/B200 training image: CUDA 12.8 devel (provides nvcc for Blackwell FlashInfer)
+# + vLLM 0.17.1 (torch 2.10 + transformers 4.57.6) + PEFT + W&B + POISE core/estimator.
 train_image = (
-    modal.Image.debian_slim(python_version="3.11")
-    .apt_install("git")
+    modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.11")
+    .apt_install("git", "build-essential")
     .run_commands(
         f"git clone {POISE_REPO_URL} /opt/poise && git -C /opt/poise checkout {POISE_REPO_REV}",
         "pip install --no-cache-dir vllm==0.17.1",
@@ -75,6 +78,7 @@ train_image = (
     .add_local_dir(str(REPO_ROOT / "modal_exp"), remote_path="/opt/repo/modal_exp", copy=True)
     .add_local_file(str(REPO_ROOT / "mlcppo.py"), remote_path="/opt/repo/mlcppo.py", copy=True)
     .env({
+        "CUDA_HOME": "/usr/local/cuda",
         "PYTHONPATH": "/opt/repo:/opt/poise/src",
         "TOKENIZERS_PARALLELISM": "false",
         "VLLM_NO_USAGE_STATS": "1",
@@ -278,7 +282,7 @@ class OnlineOfficialPOISE:
         then refit every 8 steps.
     """
 
-    def __init__(self, bootstrap_steps: int = 16, refit_every: int = 8, min_fit_rows: int = 16, seed: int = 42):
+    def __init__(self, bootstrap_steps: int = 16, refit_every: int = 1, min_fit_rows: int = 16, seed: int = 42):
         from poise.estimator import EstimatorFitConfig, FeatureBuilderConfig
 
         poise_cfg_dir = Path("/opt/poise/src/poise/config")
@@ -298,6 +302,7 @@ class OnlineOfficialPOISE:
         self.estimators: dict[str, Any] = {"math": None, "code": None, "other": None}
         self.observed_steps: dict[str, int] = {"math": 0, "code": 0, "other": 0}
         self.retrain_counts: dict[str, int] = {"math": 0, "code": 0, "other": 0}
+        self.last_fit_info: dict[str, dict[str, Any]] = {}
 
     def compute_baselines_and_update(
         self,
@@ -406,21 +411,31 @@ class OnlineOfficialPOISE:
                 flat_rows = [r for grp in self.buffers[dom] for r in grp]
                 flat_targets = [r["target"] for r in flat_rows]
                 if len(set(flat_targets)) >= 2:
-                    est, _fit_info = fit_estimator(
+                    est, fit_info = fit_estimator(
                         rows=flat_rows,
                         feature_config=self.feature_config,
                         fit_config=self.fit_config,
                     )
                     self.estimators[dom] = est
                     self.retrain_counts[dom] += 1
+                    self.last_fit_info[dom] = fit_info or {}
 
+        zero_adv = sum(1 for r, b in zip(rewards, baselines) if abs(r - b) < 1e-8)
         diag = {
             "poise/used_estimator_frac": used_est_count / max(1, n),
+            "poise/zero_adv_frac": zero_adv / max(1, n),
+            "poise/ready_math": float(self.estimators["math"] is not None),
+            "poise/ready_code": float(self.estimators["code"] is not None),
+            "poise/ready_other": float(self.estimators["other"] is not None),
             "poise/buf_math": float(self.row_counts["math"]),
             "poise/buf_code": float(self.row_counts["code"]),
             "poise/buf_other": float(self.row_counts["other"]),
             "poise/retrains_total": float(sum(self.retrain_counts.values())),
         }
+        for dom, info in self.last_fit_info.items():
+            for k, v in info.items():
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    diag[f"poise/fit_{dom}_{k}"] = float(v)
         return baselines, diag
 
     def state_dict(self) -> dict[str, Any]:
@@ -513,19 +528,15 @@ def score_guru_batch_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @app.function(
     image=train_image,
-    gpu="H100",
+    gpu="B200",
     cpu=8,
     memory=65536,
     timeout=60 * 25,
     volumes={"/vol": vol},
     secrets=[hf_secret],
 )
-def benchmark_spec_decode(num_prompts: int = 64, batch_size: int = 8) -> dict[str, Any]:
-    """Benchmark warm H100 vLLM (LoRA enabled) with vs. without Qwen3-0.6B draft speculation.
-
-    Opus Gate G2 Rule 2: test ONCE on frozen weights on 64 real GURU prompts at 16k cap;
-    adopt ONLY if >= 1.3x wall-clock speedup AND works cleanly with LoRA.
-    """
+def benchmark_eagle3_b200(batch_size: int = 32) -> dict[str, Any]:
+    """Benchmark B200 (no-spec vs. AngelSlim/Qwen3-4B_eagle3) at bs=32 & bs=8 with LoRA + logprobs=1."""
     import torch
     from huggingface_hub import snapshot_download
     from peft import LoraConfig, get_peft_model
@@ -535,18 +546,19 @@ def benchmark_spec_decode(num_prompts: int = 64, batch_size: int = 8) -> dict[st
 
     vol.reload()
     os.environ["HF_HOME"] = "/vol/hf_cache"
+    gpu_name = torch.cuda.get_device_name(0)
+    print(f"[bench-b200] Running on GPU: {gpu_name}", flush=True)
+
     model_dir = f"/vol/models/qwen3_4b_{QWEN3_4B_REV[:12]}"
-    draft_dir = "/vol/models/qwen3_0p6b_draft"
-    if not Path(draft_dir).is_dir() or not list(Path(draft_dir).glob("*.safetensors")):
-        print(f"[bench] Caching draft model {QWEN3_DRAFT_MODEL} -> {draft_dir}", flush=True)
-        snapshot_download(QWEN3_DRAFT_MODEL, local_dir=draft_dir)
+    eagle3_dir = "/vol/models/qwen3_4b_eagle3"
+    if not Path(eagle3_dir).is_dir() or not list(Path(eagle3_dir).glob("*.safetensors")):
+        print(f"[bench-b200] Caching EAGLE-3 draft head {QWEN3_EAGLE3_MODEL} -> {eagle3_dir}", flush=True)
+        snapshot_download(QWEN3_EAGLE3_MODEL, local_dir=eagle3_dir)
         vol.commit()
 
-    # Load 64 deterministic real GURU training prompts
     train_path = Path("/vol/work/runs/guru_4b/train_noscience.jsonl")
     all_rows = [json.loads(x) for x in train_path.open()]
-    rng = random.Random(42)
-    sample_rows = rng.sample(all_rows, k=num_prompts)
+    sample_rows = random.Random(42).sample(all_rows, k=batch_size)
 
     tok = AutoTokenizer.from_pretrained(model_dir, use_fast=True)
     prompt_ids = [
@@ -563,11 +575,11 @@ def benchmark_spec_decode(num_prompts: int = 64, batch_size: int = 8) -> dict[st
     ]
     max_model_len = max(len(x) for x in prompt_ids) + 16384
 
-    # Create a real r=32 zero-init LoRA adapter on /tmp so we test exact LoRA compatibility!
-    lora_dir = Path("/tmp/bench_lora")
+    # Create real r=32 LoRA adapter + verify PyTorch Blackwell forward pass & layer-19 hook
+    lora_dir = Path("/tmp/bench_lora_b200")
     if lora_dir.exists():
         shutil.rmtree(lora_dir)
-    base_m = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.bfloat16, device_map="cpu")
+    base_m = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.bfloat16, attn_implementation="sdpa")
     peft_m = get_peft_model(
         base_m,
         LoraConfig(
@@ -577,9 +589,25 @@ def benchmark_spec_decode(num_prompts: int = 64, batch_size: int = 8) -> dict[st
         ),
     )
     peft_m.save_pretrained(lora_dir)
-    del peft_m, base_m
+    peft_m.to("cuda").eval()
 
-    def _run_mode(use_spec: bool) -> dict[str, Any]:
+    # Verify hidden_states[20] == model.layers[19] on B200
+    with torch.no_grad():
+        hook_out = {}
+        h = peft_m.base_model.model.model.layers[19].register_forward_hook(
+            lambda _m, _inp, out: hook_out.__setitem__("l19", (out[0] if isinstance(out, tuple) else out).detach())
+        )
+        dummy = torch.tensor([[tok.eos_token_id, tok.eos_token_id]], device="cuda")
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
+            d_out = peft_m(input_ids=dummy, output_hidden_states=True, use_cache=False)
+        h.remove()
+        l19_err = float((d_out.hidden_states[20].float() - hook_out["l19"].float()).abs().max().item())
+        assert l19_err < 1e-4, f"B200 layer-19 mismatch: {l19_err}"
+        del d_out, hook_out, dummy
+    print(f"[bench-b200] PyTorch Blackwell layer-19 unit test OK (err={l19_err:.2e})", flush=True)
+
+    def _run_mode(use_eagle3: bool, bs_run: int) -> dict[str, Any]:
+        chunk = prompt_ids[:bs_run]
         t_init = time.monotonic()
         kwargs: dict[str, Any] = dict(
             model=model_dir,
@@ -588,53 +616,65 @@ def benchmark_spec_decode(num_prompts: int = 64, batch_size: int = 8) -> dict[st
             max_lora_rank=32,
             max_loras=1,
             max_model_len=max_model_len,
-            max_num_seqs=max(batch_size, 32),
-            gpu_memory_utilization=0.45,
+            max_num_seqs=max(bs_run, 32),
+            gpu_memory_utilization=0.50,
             enable_prefix_caching=False,
             skip_tokenizer_init=True,
             seed=42,
         )
-        if use_spec:
+        if use_eagle3:
             kwargs["speculative_config"] = {
-                "model": draft_dir,
-                "num_speculative_tokens": 5,
+                "method": "eagle3",
+                "model": eagle3_dir,
+                "num_speculative_tokens": 3,
             }
         try:
             llm = LLM(**kwargs)
         except Exception as exc:
-            return {"ok": False, "error": f"init failed: {exc!r}"}
+            return {"ok": False, "use_eagle3": use_eagle3, "bs": bs_run, "error": f"init failed: {exc!r}"}
         init_s = time.monotonic() - t_init
 
         t_gen = time.monotonic()
         total_toks = 0
         truncs = 0
+        sync_med = None
         try:
             lora_req = LoRARequest("bench", 1, str(lora_dir))
-            for b_idx, off in enumerate(range(0, len(prompt_ids), batch_size)):
-                chunk = prompt_ids[off : off + batch_size]
-                params = [
-                    SamplingParams(
-                        temperature=1.0, top_p=1.0, top_k=-1, max_tokens=16384,
-                        logprobs=1, seed=42 + off + i, detokenize=False,
-                        ignore_eos=True, stop_token_ids=[tok.eos_token_id],
-                        include_stop_str_in_output=True,
-                    )
-                    for i in range(len(chunk))
-                ]
-                outs = llm.generate([{"prompt_token_ids": p} for p in chunk], params, lora_request=lora_req, use_tqdm=False)
-                for o in outs:
-                    c = o.outputs[0]
-                    total_toks += len(c.token_ids)
-                    if c.finish_reason == "length":
-                        truncs += 1
-                elapsed = time.monotonic() - t_gen
-                print(
-                    f"[bench {'spec' if use_spec else 'base'}] {min(off + batch_size, len(prompt_ids))}/{len(prompt_ids)} "
-                    f"toks={total_toks:,} elapsed={elapsed:.1f}s ({total_toks/max(elapsed,1e-6):.0f} tok/s)",
-                    flush=True,
+            params = [
+                SamplingParams(
+                    temperature=1.0, top_p=1.0, top_k=-1, max_tokens=16384,
+                    logprobs=1, seed=42 + i, detokenize=False,
+                    ignore_eos=True, stop_token_ids=[tok.eos_token_id],
+                    include_stop_str_in_output=True,
                 )
+                for i in range(len(chunk))
+            ]
+            outs = llm.generate([{"prompt_token_ids": p} for p in chunk], params, lora_request=lora_req, use_tqdm=False)
+            gen_s = time.monotonic() - t_gen
+            for o in outs:
+                c = o.outputs[0]
+                total_toks += len(c.token_ids)
+                if c.finish_reason == "length":
+                    truncs += 1
+
+            # Verify vLLM vs PyTorch sync on first 2 generated sequences
+            devs = []
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
+                for p_ids, o in list(zip(chunk, outs))[:2]:
+                    c = o.outputs[0]
+                    t_ids = list(c.token_ids)
+                    beh_lp = torch.tensor([float(d[t].logprob) for t, d in zip(t_ids, c.logprobs)], dtype=torch.float32, device="cuda")
+                    inp = torch.tensor([p_ids + t_ids], dtype=torch.long, device="cuda")
+                    attn = torch.ones_like(inp)
+                    out_m = peft_m(input_ids=inp, attention_mask=attn, position_ids=position_ids_from_mask(attn), use_cache=False)
+                    logits = out_m.logits[:, len(p_ids) - 1 : len(p_ids) - 1 + len(t_ids)]
+                    comp = torch.tensor([t_ids], dtype=torch.long, device="cuda")
+                    old_lp, _, _ = sequence_log_probs_and_stats(logits, comp, temperature=1.0)
+                    devs.append((old_lp[0] - beh_lp).exp().sub(1.0).abs().float().cpu())
+                    del out_m, logits
+            sync_med = float(torch.cat(devs).median().item())
         except Exception as exc:
-            return {"ok": False, "init_s": init_s, "error": f"generate failed: {exc!r}"}
+            return {"ok": False, "use_eagle3": use_eagle3, "bs": bs_run, "init_s": round(init_s, 1), "error": f"generate failed: {exc!r}"}
         finally:
             try:
                 llm.llm_engine.engine_core.shutdown()
@@ -643,43 +683,37 @@ def benchmark_spec_decode(num_prompts: int = 64, batch_size: int = 8) -> dict[st
             del llm
             torch.cuda.empty_cache()
 
-        gen_s = time.monotonic() - t_gen
+        tok_s = total_toks / max(gen_s, 1e-6)
         return {
             "ok": True,
-            "use_spec": use_spec,
-            "init_s": round(init_s, 2),
-            "gen_s": round(gen_s, 2),
+            "use_eagle3": use_eagle3,
+            "bs": bs_run,
+            "init_s": round(init_s, 1),
+            "gen_s": round(gen_s, 1),
             "total_tokens": total_toks,
-            "tok_per_s": round(total_toks / max(gen_s, 1e-6), 1),
+            "tok_per_s": round(tok_s, 1),
             "truncations": truncs,
+            "sync_median_dev": round(sync_med, 6) if sync_med is not None else None,
+            "est_gen_only_10m_usd": round((10_000_000 / max(tok_s, 1.0)) / 3600.0 * GPU_HOURLY_USD["B200"], 2),
         }
 
-    print(f"[bench] Running baseline (no spec) on {num_prompts} GURU prompts (bs={batch_size})...", flush=True)
-    res_base = _run_mode(use_spec=False)
-    print(f"[bench] Baseline: {res_base}", flush=True)
+    # Test bs=32 (no-spec vs EAGLE-3) and bs=8 (no-spec vs EAGLE-3)
+    results = {}
+    for bs_run in (32, 8):
+        print(f"[bench-b200] Running bs={bs_run} NO-SPEC...", flush=True)
+        r_base = _run_mode(use_eagle3=False, bs_run=bs_run)
+        print(f"[bench-b200] bs={bs_run} NO-SPEC: {r_base}", flush=True)
 
-    print(f"[bench] Running Qwen3-0.6B draft spec on {num_prompts} GURU prompts (bs={batch_size})...", flush=True)
-    res_spec = _run_mode(use_spec=True)
-    print(f"[bench] Draft spec: {res_spec}", flush=True)
+        print(f"[bench-b200] Running bs={bs_run} EAGLE-3...", flush=True)
+        r_e3 = _run_mode(use_eagle3=True, bs_run=bs_run)
+        print(f"[bench-b200] bs={bs_run} EAGLE-3: {r_e3}", flush=True)
 
-    speedup = None
-    adopt = False
-    if res_base.get("ok") and res_spec.get("ok"):
-        speedup = round(res_spec["tok_per_s"] / max(res_base["tok_per_s"], 1e-6), 3)
-        wall_speedup = round(res_base["gen_s"] / max(res_spec["gen_s"], 1e-6), 3)
-        adopt = wall_speedup >= 1.3
-    else:
-        wall_speedup = None
+        speedup = None
+        if r_base.get("ok") and r_e3.get("ok"):
+            speedup = round(r_e3["tok_per_s"] / max(r_base["tok_per_s"], 1e-6), 3)
+        results[f"bs{bs_run}"] = {"no_spec": r_base, "eagle3": r_e3, "tok_speedup": speedup}
 
-    return {
-        "num_prompts": num_prompts,
-        "batch_size": batch_size,
-        "baseline": res_base,
-        "draft_spec": res_spec,
-        "tok_speedup": speedup,
-        "wall_speedup": wall_speedup,
-        "adopt_spec": adopt,
-    }
+    return {"gpu": gpu_name, "results": results}
 
 
 # ---------------------------------------------------------------------------
@@ -690,7 +724,7 @@ def benchmark_spec_decode(num_prompts: int = 64, batch_size: int = 8) -> dict[st
     image=train_image,
     gpu="H100",
     cpu=8,
-    memory=65536,
+    memory=98304,
     timeout=60 * 60 * 14,  # 14 hours max per invocation (auto-resumes cleanly if ever interrupted)
     volumes={"/vol": vol},
     secrets=[wandb_secret],
@@ -714,8 +748,13 @@ def train_guru_arm(
     max_completion_length: int = 16384,
     seed: int = 42,
     save_every_tokens: int = 500_000,
-    use_spec_decode: bool = False,
+    milestone_tokens: int = 5_000_000,
+    max_steps: int = 0,
+    poise_bootstrap_steps: int = 16,
+    poise_min_fit_rows: int = 16,
+    spec_method: str = "none",
     use_sleep_mode: bool = False,
+    gpu_label: str = "H100",
     ratio_tolerance: float = 0.01,
     max_sync_median_dev: float = 0.05,
     wandb_group: str = "step2-pilot",
@@ -838,7 +877,12 @@ def train_guru_arm(
         critic_net = MultiLayerCritic(hidden_size, critic_layers, head_size=256, aggregation="mean").to(device=device, dtype=torch.float32)
     elif critic == "poise_l19":
         critic_layers = [20]  # hidden_states[20] == model.layers[19]
-        poise_bank = OnlineOfficialPOISE(bootstrap_steps=16, refit_every=8, min_fit_rows=16, seed=seed)
+        poise_bank = OnlineOfficialPOISE(
+            bootstrap_steps=poise_bootstrap_steps,
+            refit_every=1,
+            min_fit_rows=poise_min_fit_rows,
+            seed=seed,
+        )
     elif critic == "batch_loo":
         critic_layers = []
 
@@ -853,6 +897,7 @@ def train_guru_arm(
     step = 0
     token_count = 0
     last_saved_tokens = 0
+    saved_milestone = (out_dir / "tok_5M" / "adapter_config.json").is_file()
     wandb_run_id = None
 
     if resuming:
@@ -889,15 +934,22 @@ def train_guru_arm(
     )
     if use_sleep_mode:
         vllm_kwargs["enable_sleep_mode"] = True
-    if use_spec_decode:
-        draft_dir = "/vol/models/qwen3_0p6b_draft"
-        assert Path(draft_dir).is_dir(), f"Missing cached draft model: {draft_dir}"
-        vllm_kwargs["speculative_config"] = {"model": draft_dir, "num_speculative_tokens": 5}
+    if spec_method == "eagle3":
+        eagle3_dir = "/vol/models/qwen3_4b_eagle3"
+        assert Path(eagle3_dir).is_dir(), f"Missing cached EAGLE-3 head: {eagle3_dir}"
+        vllm_kwargs["speculative_config"] = {
+            "method": "eagle3",
+            "model": eagle3_dir,
+            "num_speculative_tokens": 3,
+        }
+    elif spec_method != "none":
+        raise ValueError(f"Unknown spec_method: {spec_method}")
 
+    gpu_device_name = torch.cuda.get_device_name(0)
     t_vllm = time.monotonic()
     llm = LLM(**vllm_kwargs)
     vllm_init_s = time.monotonic() - t_vllm
-    print(f"[train {run_name}] Warm vLLM initialized in {vllm_init_s:.1f}s (sleep_mode={use_sleep_mode}, spec={use_spec_decode})", flush=True)
+    print(f"[train {run_name}] Warm vLLM initialized on {gpu_device_name} in {vllm_init_s:.1f}s (sleep_mode={use_sleep_mode}, spec={spec_method})", flush=True)
 
     # 4. Initialize W&B run (resumable across Modal invocations)
     run = wandb.init(
@@ -926,10 +978,11 @@ def train_guru_arm(
             "max_prompt_length": max_prompt_length,
             "max_completion_length": max_completion_length,
             "seed": seed,
-            "use_spec_decode": use_spec_decode,
+            "spec_method": spec_method,
             "use_sleep_mode": use_sleep_mode,
             "model": f"{QWEN3_4B_MODEL}@{QWEN3_4B_REV[:12]}",
-            "gpu": "H100",
+            "gpu": gpu_label,
+            "gpu_device_name": gpu_device_name,
         },
     )
     wandb_run_id = run.id
@@ -972,7 +1025,7 @@ def train_guru_arm(
 
     try:
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
-            while token_count < token_budget:
+            while token_count < token_budget and (max_steps <= 0 or step < max_steps):
                 step += 1
                 t_step = time.monotonic()
 
@@ -1372,8 +1425,11 @@ def train_guru_arm(
                     flush=True,
                 )
 
-                # Save resumable checkpoint periodically and at milestones
-                if token_count - last_saved_tokens >= save_every_tokens or token_count >= token_budget:
+                # Save resumable checkpoint periodically, one-time 5M milestone, and at budget end
+                if milestone_tokens > 0 and not saved_milestone and token_count >= milestone_tokens:
+                    _save_checkpoint("tok_5M")
+                    saved_milestone = True
+                if token_count - last_saved_tokens >= save_every_tokens or token_count >= token_budget or (max_steps > 0 and step >= max_steps):
                     _save_checkpoint("latest")
                     last_saved_tokens = token_count
 
@@ -1395,11 +1451,13 @@ def train_guru_arm(
     elapsed_total = time.monotonic() - t_train_start
     session_tokens = token_count - start_tokens
     avg_tok_s = session_tokens / max(elapsed_total, 1e-6)
-    # H100 Modal rate = $4.29/hr
-    est_cost_10m = (10_000_000 / max(avg_tok_s, 1.0)) / 3600.0 * 4.29
+    hourly_usd = GPU_HOURLY_USD.get(gpu_label, 4.29)
+    est_cost_10m = (10_000_000 / max(avg_tok_s, 1.0)) / 3600.0 * hourly_usd
     return {
         "run_name": run_name,
         "critic": critic,
+        "gpu": gpu_label,
+        "gpu_device_name": gpu_device_name,
         "steps": step,
         "generated_tokens": token_count,
         "elapsed_s": round(elapsed_total, 1),
@@ -1427,17 +1485,138 @@ def main(
     critic_reduction: str = "seq_mean",
     tis_cap: float = 0.0,
     seed: int = 42,
-    use_spec_decode: bool = False,
+    max_completion_length: int = 16384,
+    max_steps: int = 0,
+    poise_bootstrap_steps: int = 16,
+    poise_min_fit_rows: int = 16,
+    spec_method: str = "none",
     use_sleep_mode: bool = False,
+    gpu: str = "H100",
     wandb_group: str = "step2-pilot",
 ) -> None:
-    if mode == "bench_spec":
-        res = benchmark_spec_decode.remote(num_prompts=64, batch_size=batch_size)
-        print("\n=== SPECULATIVE DECODING BENCHMARK ===", flush=True)
-        print(json.dumps(res, indent=2), flush=True)
+    if mode == "bench_b200_eagle3":
+        bench_res = benchmark_eagle3_b200.remote(batch_size=32)
+        print("\n=== B200 + EAGLE-3 BENCHMARK ===", json.dumps(bench_res, indent=2), flush=True)
         return
 
-    res = train_guru_arm.remote(
+    if mode == "step3":
+        # Launch all 5 Step 3 arms at bs=32/mb=8 (+ optional bs=8 Mean MCPO anchor) in parallel on B200 + EAGLE-3
+        fn_gpu = train_guru_arm.with_options(gpu=gpu)
+        arms = [
+            ("step3_mean_mcpo_10m_bs32_s42", "mean_mcpo", 32, 8),
+            ("step3_final_head_10m_bs32_s42", "final_head", 32, 8),
+            ("step3_poise_l19_10m_bs32_s42", "poise_l19", 32, 8),
+            ("step3_l19_mlp_10m_bs32_s42", "l19_mlp", 32, 8),
+            ("step3_prompt_v0_10m_bs32_s42", "prompt_v0", 32, 8),
+        ]
+        if batch_size == 8:
+            # Include exact Tanmay bs=8 anchor alongside the 5 bs=32/mb=8 arms
+            arms.append(("step3_mean_mcpo_10m_bs8_anchor_s42", "mean_mcpo", 8, 8))
+        print(f"=== Launching {len(arms)} Step 3 arms in parallel on {gpu} (spec={spec_method}) ===", flush=True)
+        handles = {}
+        for rname, c_arm, bs, mb in arms:
+            print(f"  -> {rname} (critic={c_arm}, bs={bs}, mb={mb}, budget={token_budget:,})", flush=True)
+            handles[rname] = fn_gpu.spawn(
+                run_name=rname,
+                critic=c_arm,
+                token_budget=token_budget,
+                batch_size=bs,
+                mini_batch_size=mb,
+                critic_reduction="seq_mean",
+                tis_cap=0.0,
+                seed=seed,
+                save_every_tokens=1_000_000 if bs >= 32 else 500_000,
+                milestone_tokens=5_000_000,
+                poise_bootstrap_steps=16,
+                poise_min_fit_rows=16,
+                spec_method=spec_method,
+                gpu_label=gpu,
+                wandb_group="step3-repro",
+            )
+        results = {}
+        for rname, h in handles.items():
+            results[rname] = h.get()
+            print(f"\n=== FINISHED {rname} ===", json.dumps(results[rname], indent=2), flush=True)
+        print("\n=== ALL STEP 3 ARMS COMPLETE ===", json.dumps(results, indent=2), flush=True)
+        return
+
+    if mode == "bench_eagle3_and_smoke":
+        print("=== Launching B200 EAGLE-3 benchmark + 3 arm smoke tests in parallel ===", flush=True)
+        bench_h = benchmark_eagle3_b200.spawn(batch_size=32)
+        fn_gpu = train_guru_arm.with_options(gpu=gpu)
+        poise_h = fn_gpu.spawn(
+            run_name="smoke_poise_l19_s42",
+            critic="poise_l19",
+            token_budget=500_000,
+            batch_size=8,
+            max_completion_length=2048,
+            max_steps=4,
+            save_every_tokens=1,
+            milestone_tokens=0,
+            poise_bootstrap_steps=2,
+            poise_min_fit_rows=4,
+            seed=42,
+            gpu_label=gpu,
+            wandb_group="step2-smoke",
+        )
+        v0_h = fn_gpu.spawn(
+            run_name="smoke_prompt_v0_s42",
+            critic="prompt_v0",
+            token_budget=500_000,
+            batch_size=8,
+            max_completion_length=2048,
+            max_steps=2,
+            save_every_tokens=500_000,
+            milestone_tokens=0,
+            seed=42,
+            gpu_label=gpu,
+            wandb_group="step2-smoke",
+        )
+        l19_h = fn_gpu.spawn(
+            run_name="smoke_l19_mlp_s42",
+            critic="l19_mlp",
+            token_budget=500_000,
+            batch_size=8,
+            max_completion_length=2048,
+            max_steps=2,
+            save_every_tokens=500_000,
+            milestone_tokens=0,
+            seed=42,
+            gpu_label=gpu,
+            wandb_group="step2-smoke",
+        )
+
+        poise_part1 = poise_h.get()
+        print("\n=== POISE SMOKE PART 1 (steps 1-4) ===", json.dumps(poise_part1, indent=2), flush=True)
+        # Exercise full checkpoint reload + resume of fitted sklearn POISE estimators on GPU!
+        print("=== Resuming POISE smoke test to step 5 (verifying sklearn estimator reload) ===", flush=True)
+        poise_part2 = fn_gpu.remote(
+            run_name="smoke_poise_l19_s42",
+            critic="poise_l19",
+            token_budget=500_000,
+            batch_size=8,
+            max_completion_length=2048,
+            max_steps=5,
+            save_every_tokens=1,
+            milestone_tokens=0,
+            poise_bootstrap_steps=2,
+            poise_min_fit_rows=4,
+            seed=42,
+            gpu_label=gpu,
+            wandb_group="step2-smoke",
+        )
+        v0_res = v0_h.get()
+        l19_res = l19_h.get()
+        bench_res = bench_h.get()
+
+        print("\n=== B200 + EAGLE-3 BENCHMARK ===", json.dumps(bench_res, indent=2), flush=True)
+        print("\n=== SMOKE TEST: POISE (resumed step 5) ===", json.dumps(poise_part2, indent=2), flush=True)
+        print("\n=== SMOKE TEST: PROMPT_V0 ===", json.dumps(v0_res, indent=2), flush=True)
+        print("\n=== SMOKE TEST: L19_MLP ===", json.dumps(l19_res, indent=2), flush=True)
+        return
+
+    fn_gpu = train_guru_arm.with_options(gpu=gpu)
+    res = fn_gpu.remote(
         run_name=run_name,
         critic=critic,
         token_budget=token_budget,
@@ -1445,9 +1624,14 @@ def main(
         mini_batch_size=mini_batch_size,
         critic_reduction=critic_reduction,
         tis_cap=tis_cap,
+        max_completion_length=max_completion_length,
+        max_steps=max_steps,
+        poise_bootstrap_steps=poise_bootstrap_steps,
+        poise_min_fit_rows=poise_min_fit_rows,
         seed=seed,
-        use_spec_decode=use_spec_decode,
+        spec_method=spec_method,
         use_sleep_mode=use_sleep_mode,
+        gpu_label=gpu,
         wandb_group=wandb_group,
     )
     print("\n=== TRAINING SUMMARY ===", flush=True)
