@@ -60,6 +60,7 @@ BENCHMARK_SPECS: dict[str, dict[str, Any]] = {
     "olympiad_math": {"n_samples": 4, "num_shards": 4, "kind": "math"},
     "lcb_v6": {"n_samples": 4, "num_shards": 2, "kind": "lcb"},
     "guru_193_s4": {"n_samples": 4, "num_shards": 2, "kind": "guru"},
+    "gpqa_diamond": {"n_samples": 4, "num_shards": 1, "kind": "gpqa"},
 }
 
 CORE8_CHECKPOINTS: list[tuple[str, str | None, int]] = [
@@ -98,19 +99,21 @@ prep_image = (
     .env({"PYTHONPATH": "/opt/repo"})
 )
 
-# 2. Fast vLLM 0.17.1 H200 generation image (native LoRA + prefix caching)
+# 2. Fast vLLM 0.17.1 B200 generation image (CUDA 12.8 devel for Blackwell FlashInfer + merged LoRA + prefix caching)
 vllm_image = (
-    modal.Image.debian_slim(python_version="3.11")
-    .pip_install(
-        "vllm==0.17.1",
-        "transformers>=4.51.0",
-        "huggingface-hub>=0.29.0",
+    modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.11")
+    .apt_install("git", "build-essential")
+    .run_commands(
+        "pip install --no-cache-dir vllm==0.17.1",
+        "pip install --no-cache-dir peft>=0.14.0 accelerate>=1.2.0 transformers>=4.51.0 huggingface-hub>=0.29.0",
     )
     .add_local_dir(str(REPO_ROOT / "modal_exp"), remote_path="/opt/repo/modal_exp", copy=True)
     .env({
+        "CUDA_HOME": "/usr/local/cuda",
         "PYTHONPATH": "/opt/repo",
         "TOKENIZERS_PARALLELISM": "false",
         "VLLM_NO_USAGE_STATS": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
     })
 )
 
@@ -223,6 +226,49 @@ def _grade_math_single(completion: str, gold_answers: list[str], is_aime: bool =
     return 0.0
 
 
+def _grade_gpqa_single(completion: str, gold_answer: str) -> float:
+    """Deterministic GPQA Diamond multiple-choice grader (A-D, zero random guessing)."""
+    gold = str(gold_answer).strip().upper()
+    if not gold:
+        return 0.0
+    if "</think>" in completion:
+        tail = completion.split("</think>")[-1]
+    elif "<think>" in completion:
+        # Truncated inside reasoning block before emitting a final answer
+        return 0.0
+    else:
+        tail = completion
+
+    def _clean_letter(raw: str | None) -> str | None:
+        if not raw:
+            return None
+        s = raw.strip()
+        # Unwrap common LaTeX wrappers like \text{A}, \mathrm{B}, \mathbf{C}, $A$
+        for _ in range(3):
+            s = re.sub(r"^\\(?:text|mathrm|mathbf|textbf|boldsymbol|rm|bf)\s*\{(.*)\}$", r"\1", s.strip())
+            s = s.strip().strip("$").strip()
+        m = re.fullmatch(r"\(?([A-D])\)?\.?", s, flags=re.IGNORECASE)
+        if m:
+            return m.group(1).upper()
+        # Handle "\boxed{A) ...}" or "\boxed{Option A}"
+        m2 = re.match(r"^(?:option\s+)?\(?([A-D])(?:\)|\.|\s|$)", s, flags=re.IGNORECASE)
+        if m2:
+            return m2.group(1).upper()
+        return None
+
+    boxed = _extract_last_boxed(tail)
+    pred = _clean_letter(boxed)
+    if pred is None:
+        # Fallback to explicit answer statements in the post-think tail
+        matches = re.findall(
+            r"(?i)(?:final\s+answer|the\s+correct\s+answer\s+is|the\s+answer\s+is|answer)\s*(?::|is)?\s*\*?\*?\s*\$?(?:\\(?:text|mathrm|mathbf)\{)?\(?([A-D])\)?(?:\})?\$?\*?\*?(?:\b|\)|\.|$)",
+            tail,
+        )
+        if matches:
+            pred = matches[-1].upper()
+    return 1.0 if pred == gold else 0.0
+
+
 def _decode_lcb_private_tests(raw: str) -> list[dict[str, Any]]:
     if not raw:
         return []
@@ -282,10 +328,72 @@ def prepare_unified_datasets(lcb_min_date: str = "2024-10-01", force_rebuild: bo
     os.environ["HF_HOME"] = "/vol/hf_cache"
     out_root = Path("/vol/unified_16k_data")
     meta_path = out_root / "manifest.json"
+    def _prep_gpqa_diamond(out_dir: Path, mf: dict[str, Any], train_norm: set[str], train_ngrams: set[str]) -> None:
+        import pyarrow.parquet as pq
+
+        gpqa_pq = Path("/vol/poise_eval_data/offline_eval/stem__gpqa_diamond_198.parquet")
+        assert gpqa_pq.is_file(), f"Missing {gpqa_pq}; run step1_verify.py first."
+        tbl = pq.read_table(gpqa_pq)
+        items_gpqa: list[dict[str, Any]] = []
+        gpqa_dropped = 0
+        for i in range(tbl.num_rows):
+            row = {c: tbl[c][i].as_py() for c in tbl.column_names}
+            p_raw = row["prompt"]
+            if isinstance(p_raw, list):
+                msgs = [{"role": str(m.get("role", "user")), "content": str(m.get("content", ""))} for m in p_raw]
+            else:
+                msgs = [{"role": "user", "content": str(p_raw)}]
+            q_txt = " ".join(m["content"] for m in msgs)
+            if train_norm:
+                nt = _norm_text(q_txt)
+                ngs = _word_ngrams(q_txt, 13)
+                is_c = nt in train_norm or (bool(ngs) and (sum(1 for g in ngs if g in train_ngrams) / len(ngs)) >= 0.30)
+                if is_c:
+                    gpqa_dropped += 1
+                    continue
+            rm = row.get("reward_model") or {}
+            gt = rm.get("ground_truth") if isinstance(rm, dict) else row.get("ground_truth")
+            assert gt is not None and str(gt).strip(), f"Missing GPQA ground_truth on row {i}: {row.keys()}"
+            items_gpqa.append({
+                "id": f"gpqa_{i}",
+                "data_source": str(row.get("data_source", "stem__gpqa_diamond")),
+                "messages": msgs,
+                "gold_answer": str(gt).strip().upper(),
+                "extra_info": row.get("extra_info") or {},
+            })
+        assert len(items_gpqa) == 198, f"Expected 198 GPQA Diamond rows, got {len(items_gpqa)}"
+        p = out_dir / "gpqa_diamond.jsonl"
+        with p.open("w", encoding="utf-8") as f:
+            for idx, it in enumerate(items_gpqa):
+                it["index"] = idx
+                f.write(json.dumps(it, ensure_ascii=False) + "\n")
+        h = hashlib.sha256("\n".join(str(it["id"]) for it in items_gpqa).encode()).hexdigest()[:16]
+        mf.setdefault("counts", {})["gpqa_diamond"] = len(items_gpqa)
+        mf.setdefault("hashes", {})["gpqa_diamond"] = h
+        mf.setdefault("dedup_dropped", {})["gpqa_diamond"] = gpqa_dropped
+        print(f"[prep] Saved gpqa_diamond: n={len(items_gpqa)} sha={h} (dedup dropped {gpqa_dropped})", flush=True)
+
     if meta_path.is_file() and not force_rebuild:
         meta = json.loads(meta_path.read_text())
         if all((out_root / f"{b}.jsonl").is_file() for b in BENCHMARK_SPECS):
             print("[prep] Using cached unified_16k_data manifest:", json.dumps(meta["counts"]), flush=True)
+            return meta
+        # Incremental add: if only gpqa_diamond is missing, preserve existing 6 benchmark files/hashes untouched!
+        orig6 = ("aime_24", "aime_25", "aime_26", "olympiad_math", "lcb_v6", "guru_193_s4")
+        if all((out_root / f"{b}.jsonl").is_file() for b in orig6) and not (out_root / "gpqa_diamond.jsonl").is_file():
+            train_path = Path("/vol/work/runs/guru_4b/train_noscience.jsonl")
+            t_norm: set[str] = set()
+            t_ng: set[str] = set()
+            if train_path.is_file():
+                with train_path.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        row = json.loads(line)
+                        p_txt = " ".join(str(m.get("content", "")) for m in row["prompt"]) if isinstance(row.get("prompt"), list) else str(row.get("prompt", ""))
+                        t_norm.add(_norm_text(p_txt))
+                        t_ng.update(_word_ngrams(p_txt, 13))
+            _prep_gpqa_diamond(out_root, meta, t_norm, t_ng)
+            meta_path.write_text(json.dumps(meta, indent=2))
+            vol.commit()
             return meta
 
     out_root.mkdir(parents=True, exist_ok=True)
@@ -469,20 +577,23 @@ def prepare_unified_datasets(lcb_min_date: str = "2024-10-01", force_rebuild: bo
     assert len(items_guru) == 193, f"Expected 193 non-science GURU rows, got {len(items_guru)}"
     _save_bench("guru_193_s4", items_guru)
 
+    # 7. GPQA Diamond (198 questions, exact POISE parquet)
+    _prep_gpqa_diamond(out_root, manifest, guru_train_norm, guru_train_ngrams)
+
     meta_path.write_text(json.dumps(manifest, indent=2))
     vol.commit()
     return manifest
 
 
 # ---------------------------------------------------------------------------
-# 2. H200 vLLM Generation Worker (1 shard per call, cached on /vol)
+# 2. B200 vLLM Generation Worker (1 shard per call, merged LoRA + high concurrency)
 # ---------------------------------------------------------------------------
 
 @app.function(
     image=vllm_image,
-    gpu="H200",
-    cpu=8,
-    memory=49152,
+    gpu="B200",
+    cpu=2,
+    memory=32768,
     timeout=60 * 120,
     volumes={"/vol": vol},
 )
@@ -495,10 +606,11 @@ def generate_benchmark_shard(
     n_samples: int,
 ) -> dict[str, Any]:
     """Generate `n_samples` completions per prompt at T=0.6, top_p=0.95, top_k=20, 16k cap."""
+    import gc
+    import shutil
     import vllm
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
-    from vllm.lora.request import LoRARequest
 
     vol.reload()
     out_dir = Path(f"/vol/evals/unified_16k/{method}/{benchmark}")
@@ -528,42 +640,63 @@ def generate_benchmark_shard(
     max_prompt_len = max((len(p) for p in prompt_ids_list), default=512)
     max_model_len = max(18432, max_prompt_len + UNIFIED_MAX_TOKENS + 64)
 
+    merged_dir: Path | None = None
+    serve_model_path = str(model_dir)
+    if adapter_rel_path:
+        import torch
+        from peft import PeftModel
+        from transformers import AutoModelForCausalLM
+
+        adapter_dir = Path("/vol") / adapter_rel_path
+        assert (adapter_dir / "adapter_config.json").is_file(), f"Missing LoRA adapter at {adapter_dir}"
+        merged_dir = Path(f"/tmp/merged_{method}_{benchmark}_s{shard_idx}")
+        if merged_dir.exists():
+            shutil.rmtree(merged_dir)
+        t_merge = time.monotonic()
+        print(f"[gen {method}/{benchmark} s{shard_idx}/{num_shards}] Merging LoRA {adapter_dir} -> {merged_dir}...", flush=True)
+        base_m = AutoModelForCausalLM.from_pretrained(
+            str(model_dir), torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
+        )
+        merged_m = PeftModel.from_pretrained(base_m, str(adapter_dir)).merge_and_unload()
+        merged_m.save_pretrained(str(merged_dir))
+        tokenizer.save_pretrained(str(merged_dir))
+        del merged_m, base_m
+        gc.collect()
+        print(f"[gen {method}/{benchmark} s{shard_idx}/{num_shards}] Merged LoRA in {time.monotonic() - t_merge:.1f}s", flush=True)
+        serve_model_path = str(merged_dir)
+
     llm_kwargs: dict[str, Any] = {
-        "model": str(model_dir),
+        "model": serve_model_path,
         "skip_tokenizer_init": True,
         "dtype": "bfloat16",
         "max_model_len": max_model_len,
         "enable_prefix_caching": True,
-        "gpu_memory_utilization": 0.88,
-        "max_num_seqs": 64,
+        "gpu_memory_utilization": 0.90,
+        "max_num_seqs": 256,
         "disable_log_stats": True,
     }
-    lora_req = None
-    if adapter_rel_path:
-        adapter_dir = Path("/vol") / adapter_rel_path
-        assert (adapter_dir / "adapter_config.json").is_file(), f"Missing LoRA adapter at {adapter_dir}"
-        llm_kwargs["enable_lora"] = True
-        llm_kwargs["max_lora_rank"] = 32
-        lora_req = LoRARequest("eval_adapter", 1, str(adapter_dir))
 
     print(
-        f"[gen {method}/{benchmark} s{shard_idx}/{num_shards}] prompts={len(shard_rows)} x n={n_samples} "
-        f"({len(shard_rows)*n_samples} seqs, max_model_len={max_model_len}, vllm={vllm.__version__})",
+        f"[gen {method}/{benchmark} s{shard_idx}/{num_shards}] B200 prompts={len(shard_rows)} x n={n_samples} "
+        f"({len(shard_rows)*n_samples} seqs, max_num_seqs=256, max_model_len={max_model_len}, vllm={vllm.__version__})",
         flush=True,
     )
-    llm = LLM(**llm_kwargs)
-    sp = SamplingParams(
-        n=n_samples,
-        temperature=UNIFIED_TEMP,
-        top_p=UNIFIED_TOP_P,
-        top_k=UNIFIED_TOP_K,
-        max_tokens=UNIFIED_MAX_TOKENS,
-        seed=42,
-        stop_token_ids=[QWEN3_EOS_ID],
-    )
-    vllm_inputs = [{"prompt_token_ids": p_ids} for p_ids in prompt_ids_list]
-    gen_kwargs = {"lora_request": lora_req} if lora_req is not None else {}
-    outputs = llm.generate(vllm_inputs, sampling_params=sp, use_tqdm=False, **gen_kwargs)
+    try:
+        llm = LLM(**llm_kwargs)
+        sp = SamplingParams(
+            n=n_samples,
+            temperature=UNIFIED_TEMP,
+            top_p=UNIFIED_TOP_P,
+            top_k=UNIFIED_TOP_K,
+            max_tokens=UNIFIED_MAX_TOKENS,
+            seed=42,
+            stop_token_ids=[QWEN3_EOS_ID],
+        )
+        vllm_inputs = [{"prompt_token_ids": p_ids} for p_ids in prompt_ids_list]
+        outputs = llm.generate(vllm_inputs, sampling_params=sp, use_tqdm=False)
+    finally:
+        if merged_dir is not None and merged_dir.exists():
+            shutil.rmtree(merged_dir, ignore_errors=True)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_file = out_dir / f".shard_{shard_idx}_of_{num_shards}.tmp.jsonl"
@@ -614,6 +747,15 @@ def score_math_chunk(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for it in items:
         sc = _grade_math_single(it["completion"], it["gold_answers"], is_aime=bool(it.get("is_aime")))
+        out.append({"index": it["index"], "sample_idx": it["sample_idx"], "score": sc, "error": None})
+    return out
+
+
+@app.function(image=verifier_image, cpu=2, memory=4096, timeout=300, block_network=True)
+def score_gpqa_chunk(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for it in items:
+        sc = _grade_gpqa_single(it["completion"], it["gold_answer"])
         out.append({"index": it["index"], "sample_idx": it["sample_idx"], "score": sc, "error": None})
     return out
 
@@ -797,15 +939,19 @@ def score_and_summarize_benchmark(
                 if spec["kind"] == "math":
                     it["gold_answers"] = drow["gold_answers"]
                     it["is_aime"] = drow["is_aime"]
+                elif spec["kind"] == "gpqa":
+                    it["gold_answer"] = drow["gold_answer"]
                 else:
                     it["data_source"] = drow["data_source"]
                     it["ground_truth"] = drow["ground_truth"]
                     it["extra_info"] = drow.get("extra_info") or {}
                 payloads.append(it)
-        n_chunks = min(len(payloads), 32 if spec["kind"] == "guru" else 16)
+        n_chunks = min(len(payloads), 32 if spec["kind"] == "guru" else (4 if spec["kind"] == "gpqa" else 16))
         chunks = [payloads[i::n_chunks] for i in range(n_chunks)]
         if spec["kind"] == "math":
             chunk_out = list(score_math_chunk.map(chunks))
+        elif spec["kind"] == "gpqa":
+            chunk_out = list(score_gpqa_chunk.map(chunks))
         else:
             chunk_out = list(score_guru_chunk_u16k.map(chunks))
 
@@ -919,24 +1065,51 @@ def score_and_summarize_benchmark(
 def run_unified_16k_remote(
     preset: str = "core8",
     benchmarks_csv: str = "aime_24,aime_25,aime_26,olympiad_math,lcb_v6,guru_193_s4",
+    pairs_csv: str = "",
     git_sha: str = "",
 ) -> dict[str, Any]:
-    """Cloud orchestrator: preps datasets, fans out all H200 shards in parallel, grades & logs to W&B."""
+    """Cloud orchestrator: preps datasets, fans out missing B200 shards in parallel, grades & logs to W&B."""
     import wandb
 
     t0 = time.monotonic()
     manifest = prepare_unified_datasets.remote()
     print("=== [Unified 16k] Dataset Manifest ===", json.dumps(manifest, indent=2), flush=True)
 
-    benches = [b.strip() for b in benchmarks_csv.split(",") if b.strip()]
-    ckpts = ALL11_CHECKPOINTS if preset == "all11" else CORE8_CHECKPOINTS
+    ckpt_map = {m: (a, s) for m, a, s in ALL11_CHECKPOINTS}
+    target_pairs: list[tuple[str, str]] = []
+    if pairs_csv.strip():
+        for tok in pairs_csv.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            m_name, bname = [x.strip() for x in tok.split(":", 1)]
+            assert m_name in ckpt_map, f"Unknown checkpoint {m_name}"
+            assert bname in BENCHMARK_SPECS, f"Unknown benchmark {bname}"
+            target_pairs.append((m_name, bname))
+        benches = sorted({b for _, b in target_pairs})
+        ckpts = [(m, ckpt_map[m][0], ckpt_map[m][1]) for m in dict.fromkeys(m for m, _ in target_pairs)]
+    else:
+        benches = [b.strip() for b in benchmarks_csv.split(",") if b.strip()]
+        ckpts = ALL11_CHECKPOINTS if preset == "all11" else CORE8_CHECKPOINTS
+        for m_name, _, _ in ckpts:
+            for bname in benches:
+                target_pairs.append((m_name, bname))
 
-    # Spawn ALL missing H200 generation shards across all checkpoints x benchmarks in parallel!
+    # Spawn ALL missing B200 generation shards across target (checkpoint, benchmark) pairs in parallel!
+    vol.reload()
     gen_handles: dict[tuple[str, str], list[Any]] = {}
-    for m_name, a_path, _seed in ckpts:
-        for bname in benches:
-            spec = BENCHMARK_SPECS[bname]
-            gen_handles[(m_name, bname)] = [
+    spawned_shards = 0
+    skipped_shards = 0
+    for m_name, bname in target_pairs:
+        a_path, _seed = ckpt_map[m_name]
+        spec = BENCHMARK_SPECS[bname]
+        hs: list[Any] = []
+        for si in range(spec["num_shards"]):
+            sf = Path(f"/vol/evals/unified_16k/{m_name}/{bname}/shard_{si}_of_{spec['num_shards']}.jsonl")
+            if sf.is_file() and sf.stat().st_size > 0:
+                skipped_shards += 1
+                continue
+            hs.append(
                 generate_benchmark_shard.spawn(
                     method=m_name,
                     adapter_rel_path=a_path,
@@ -945,12 +1118,13 @@ def run_unified_16k_remote(
                     num_shards=spec["num_shards"],
                     n_samples=spec["n_samples"],
                 )
-                for si in range(spec["num_shards"])
-            ]
+            )
+            spawned_shards += 1
+        gen_handles[(m_name, bname)] = hs
 
     print(
-        f"=== [Unified 16k] Spawned {sum(len(v) for v in gen_handles.values())} H200 shard jobs "
-        f"across {len(ckpts)} checkpoints x {len(benches)} benchmarks ===",
+        f"=== [Unified 16k] Spawned {spawned_shards} B200 shard jobs (skipped {skipped_shards} cached shards) "
+        f"across {len(target_pairs)} (ckpt, bench) pairs ===",
         flush=True,
     )
 
@@ -969,8 +1143,9 @@ def run_unified_16k_remote(
     results: dict[str, dict[str, Any]] = {}
     for m_name, a_path, arm_seed in ckpts:
         m_res: dict[str, Any] = {}
-        for bname in benches:
-            m_res[bname] = score_handles[(m_name, bname)].get()
+        for pm, pb in target_pairs:
+            if pm == m_name:
+                m_res[pb] = score_handles[(pm, pb)].get()
         results[m_name] = m_res
 
         # Log one clean W&B eval run per checkpoint
@@ -1127,6 +1302,7 @@ def main(
     mode: str = "run",
     preset: str = "all11",
     benchmarks: str = "aime_24,aime_25,aime_26,olympiad_math,lcb_v6,guru_193_s4",
+    pairs: str = "",
     lcb_min_date: str = "2024-10-01",
     force_rebuild: bool = False,
 ) -> None:
@@ -1149,7 +1325,7 @@ def main(
             print(f"  {m_name:<36} | {row_str}", flush=True)
         return
 
-    out = run_unified_16k_remote.remote(preset=preset, benchmarks_csv=benchmarks, git_sha=git_sha)
+    out = run_unified_16k_remote.remote(preset=preset, benchmarks_csv=benchmarks, pairs_csv=pairs, git_sha=git_sha)
     print("\n=== UNIFIED 16K SUMMARY ===", flush=True)
     for m_name, m_res in out["results"].items():
         row_str = " | ".join(f"{b}={s['avg_at_k_exact']:.2f}% (t={s['truncation_rate']:.0f}%)" for b, s in m_res.items())
