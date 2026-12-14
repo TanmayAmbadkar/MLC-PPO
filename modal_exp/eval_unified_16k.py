@@ -618,24 +618,58 @@ def score_math_chunk(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-@app.function(image=verifier_image, cpu=2, memory=4096, timeout=900, block_network=True)
-def score_lcb_chunk(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    sys.path.insert(0, "/opt/lcb")
-    from lcb_runner.evaluation.compute_code_generation_metrics import check_correctness
+_LCB_SUBPROC_CODE = """
+import json, sys
+sys.path.insert(0, "/opt/lcb")
+from lcb_runner.evaluation.compute_code_generation_metrics import check_correctness
+req = json.loads(sys.stdin.read())
+res, _meta = check_correctness({"input_output": req["input_output"]}, req["code"], timeout=6, debug=False)
+ok = bool(isinstance(res, list) and len(res) > 0 and all(x is True or x == 1 for x in res))
+print(json.dumps({"passed": 1.0 if ok else 0.0}))
+"""
 
+
+@app.function(image=verifier_image, cpu=2, memory=4096, timeout=1200, block_network=True)
+def score_lcb_chunk(problem_batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "PYTHONPATH": "/opt/lcb",
+    }
     out = []
-    for it in items:
-        code = _extract_python_code(it["completion"])
-        sample_obj = {"input_output": it["input_output_json"]}
-        err = None
-        passed = 0.0
-        try:
-            res, _meta = check_correctness(sample_obj, code, timeout=6, debug=False)
-            if isinstance(res, list) and len(res) > 0 and all(x is True or x == 1 for x in res):
-                passed = 1.0
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-        out.append({"index": it["index"], "sample_idx": it["sample_idx"], "score": passed, "error": err})
+    for prob in problem_batch:
+        idx = prob["index"]
+        io_json = zlib.decompress(prob["io_zlib"]).decode("utf-8")
+        for s_item in prob["samples"]:
+            code = s_item["code"]
+            err = None
+            passed = 0.0
+            if not code:
+                out.append({"index": idx, "sample_idx": s_item["sample_idx"], "score": 0.0, "error": None})
+                continue
+            try:
+                req = json.dumps({"input_output": io_json, "code": code})
+                p = subprocess.run(
+                    ["prlimit", "--as=2147483648", "--", "/usr/local/bin/python3", "-c", _LCB_SUBPROC_CODE],
+                    input=req,
+                    text=True,
+                    capture_output=True,
+                    timeout=25,
+                    env=env,
+                )
+                if p.returncode == 0 and p.stdout.strip():
+                    payload = json.loads(p.stdout.strip().splitlines()[-1])
+                    passed = float(payload.get("passed", 0.0))
+                elif p.returncode != 0:
+                    passed = 0.0
+            except subprocess.TimeoutExpired:
+                passed = 0.0
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+            out.append({"index": idx, "sample_idx": s_item["sample_idx"], "score": passed, "error": err})
     return out
 
 
@@ -726,31 +760,54 @@ def score_and_summarize_benchmark(
                 gen_rows[rec["index"]] = rec
     assert len(gen_rows) == len(data_rows), f"{method}/{benchmark}: expected {len(data_rows)} rows, got {len(gen_rows)}"
 
-    # Build grading payloads
-    payloads: list[dict[str, Any]] = []
-    for idx in sorted(gen_rows.keys()):
-        drow = data_rows[idx]
-        for s in gen_rows[idx]["samples"]:
-            it = {"index": idx, "sample_idx": s["sample_idx"], "completion": s["completion"]}
-            if spec["kind"] == "math":
-                it["gold_answers"] = drow["gold_answers"]
-                it["is_aime"] = drow["is_aime"]
-            elif spec["kind"] == "lcb":
-                it["input_output_json"] = drow["input_output_json"]
-            else:
-                it["data_source"] = drow["data_source"]
-                it["ground_truth"] = drow["ground_truth"]
-                it["extra_info"] = drow.get("extra_info") or {}
-            payloads.append(it)
-
-    n_chunks = min(len(payloads), 32 if spec["kind"] in ("lcb", "guru") else 16)
-    chunks = [payloads[i::n_chunks] for i in range(n_chunks)]
-    if spec["kind"] == "math":
-        chunk_out = list(score_math_chunk.map(chunks))
-    elif spec["kind"] == "lcb":
-        chunk_out = list(score_lcb_chunk.map(chunks))
+    # Build grading payloads (for LCB, group by problem + zlib-compress tests to stay <<1MB under Modal inline gRPC limit!)
+    if spec["kind"] == "lcb":
+        prob_items = []
+        for idx in sorted(gen_rows.keys()):
+            drow = data_rows[idx]
+            prob_items.append({
+                "index": idx,
+                "io_zlib": zlib.compress(drow["input_output_json"].encode("utf-8"), level=6),
+                "samples": [
+                    {"sample_idx": s["sample_idx"], "code": _extract_python_code(s["completion"])}
+                    for s in gen_rows[idx]["samples"]
+                ],
+            })
+        # 1 problem per small batch if its compressed tests are large, else up to 4 problems per batch
+        lcb_batches: list[list[dict[str, Any]]] = []
+        cur_batch: list[dict[str, Any]] = []
+        cur_bytes = 0
+        for pi in prob_items:
+            sz = len(pi["io_zlib"]) + sum(len(x["code"]) for x in pi["samples"])
+            if cur_batch and (len(cur_batch) >= 4 or cur_bytes + sz > 500_000):
+                lcb_batches.append(cur_batch)
+                cur_batch = []
+                cur_bytes = 0
+            cur_batch.append(pi)
+            cur_bytes += sz
+        if cur_batch:
+            lcb_batches.append(cur_batch)
+        chunk_out = list(score_lcb_chunk.map(lcb_batches))
     else:
-        chunk_out = list(score_guru_chunk_u16k.map(chunks))
+        payloads: list[dict[str, Any]] = []
+        for idx in sorted(gen_rows.keys()):
+            drow = data_rows[idx]
+            for s in gen_rows[idx]["samples"]:
+                it = {"index": idx, "sample_idx": s["sample_idx"], "completion": s["completion"]}
+                if spec["kind"] == "math":
+                    it["gold_answers"] = drow["gold_answers"]
+                    it["is_aime"] = drow["is_aime"]
+                else:
+                    it["data_source"] = drow["data_source"]
+                    it["ground_truth"] = drow["ground_truth"]
+                    it["extra_info"] = drow.get("extra_info") or {}
+                payloads.append(it)
+        n_chunks = min(len(payloads), 32 if spec["kind"] == "guru" else 16)
+        chunks = [payloads[i::n_chunks] for i in range(n_chunks)]
+        if spec["kind"] == "math":
+            chunk_out = list(score_math_chunk.map(chunks))
+        else:
+            chunk_out = list(score_guru_chunk_u16k.map(chunks))
 
     score_map: dict[tuple[int, int], tuple[float, str | None]] = {}
     for c_res in chunk_out:
@@ -972,6 +1029,99 @@ def run_unified_16k_remote(
     return payload
 
 
+@app.function(
+    image=prep_image,
+    cpu=2,
+    memory=4096,
+    timeout=60 * 60,
+    volumes={"/vol": vol},
+    secrets=[wandb_secret],
+)
+def score_cached_unified_16k_remote(git_sha: str = "") -> dict[str, Any]:
+    """CPU-only ($0 GPU): grade every (checkpoint, benchmark) whose generated shards are already cached on /vol."""
+    import wandb
+
+    vol.reload()
+    t0 = time.monotonic()
+    root = Path("/vol/evals/unified_16k")
+    ready_pairs: list[tuple[str, str, int]] = []
+    missing_pairs: list[tuple[str, str, int, int]] = []
+    ckpt_seed = {m: s for m, _, s in ALL11_CHECKPOINTS}
+    ckpt_path = {m: p for m, p, _ in ALL11_CHECKPOINTS}
+
+    for m_name, _, arm_seed in ALL11_CHECKPOINTS:
+        for bname, spec in BENCHMARK_SPECS.items():
+            b_dir = root / m_name / bname
+            present = sum(
+                1
+                for si in range(spec["num_shards"])
+                if (b_dir / f"shard_{si}_of_{spec['num_shards']}.jsonl").is_file()
+                and (b_dir / f"shard_{si}_of_{spec['num_shards']}.jsonl").stat().st_size > 0
+            )
+            if present == spec["num_shards"]:
+                ready_pairs.append((m_name, bname, arm_seed))
+            elif present > 0:
+                missing_pairs.append((m_name, bname, present, spec["num_shards"]))
+
+    print(f"=== [score_cached CPU-ONLY] Ready pairs: {len(ready_pairs)}, Partial (skipped): {missing_pairs} ===", flush=True)
+    handles = {
+        (m, b): score_and_summarize_benchmark.spawn(method=m, benchmark=b, git_sha=git_sha, vllm_version="0.17.1")
+        for m, b, _ in ready_pairs
+    }
+
+    results: dict[str, dict[str, Any]] = {}
+    for (m, b), h in handles.items():
+        results.setdefault(m, {})[b] = h.get()
+
+    for m_name, m_res in results.items():
+        run = wandb.init(
+            project=WANDB_PROJECT,
+            name=f"unified16k-{m_name}",
+            group="unified-16k-eval",
+            job_type="unified-16k-eval",
+            tags=[m_name, f"seed-{ckpt_seed.get(m_name, 42)}", "unified-16k", "qwen3-4b"],
+            config={
+                "method": m_name,
+                "adapter_rel_path": ckpt_path.get(m_name),
+                "seed": ckpt_seed.get(m_name, 42),
+                "git_sha": git_sha,
+                "temperature": UNIFIED_TEMP,
+                "top_p": UNIFIED_TOP_P,
+                "top_k": UNIFIED_TOP_K,
+                "max_tokens": UNIFIED_MAX_TOKENS,
+            },
+        )
+        log_dict: dict[str, Any] = {}
+        for bname, s in m_res.items():
+            log_dict[f"u16k/{bname}_avg_exact"] = s["avg_at_k_exact"]
+            log_dict[f"u16k/{bname}_pass_any"] = s["pass_at_k_any"]
+            log_dict[f"u16k/{bname}_non_trunc_exact"] = s["non_trunc_exact"]
+            log_dict[f"u16k/{bname}_trunc_rate"] = s["truncation_rate"]
+            log_dict[f"u16k/{bname}_loop_rate"] = s["loop_rate"]
+            log_dict[f"u16k/{bname}_mean_tokens"] = s["mean_tokens"]
+            log_dict[f"u16k/{bname}_errors"] = s["errors"]
+        if all(b in m_res for b in ("aime_24", "aime_25", "aime_26")):
+            log_dict["u16k/aime_3yr_avg"] = round(
+                (m_res["aime_24"]["avg_at_k_exact"] + m_res["aime_25"]["avg_at_k_exact"] + m_res["aime_26"]["avg_at_k_exact"]) / 3.0,
+                2,
+            )
+        wandb.log(log_dict)
+        run.finish()
+
+    vol.reload()
+    out_file = root / "cached_summary.json"
+    payload = {
+        "elapsed_s": round(time.monotonic() - t0, 1),
+        "ready_count": len(ready_pairs),
+        "partial_skipped": missing_pairs,
+        "results": results,
+    }
+    out_file.write_text(json.dumps(payload, indent=2))
+    vol.commit()
+    print(f"Saved CPU-only cached summary to {out_file} in {time.monotonic() - t0:.1f}s", flush=True)
+    return payload
+
+
 @app.local_entrypoint()
 def main(
     mode: str = "run",
@@ -989,6 +1139,14 @@ def main(
     if mode == "prep":
         manifest = prepare_unified_datasets.remote(lcb_min_date=lcb_min_date, force_rebuild=force_rebuild)
         print("\n=== UNIFIED 16K DATASET MANIFEST ===", json.dumps(manifest, indent=2), flush=True)
+        return
+
+    if mode == "score_cached":
+        out = score_cached_unified_16k_remote.remote(git_sha=git_sha)
+        print("\n=== UNIFIED 16K CACHED SUMMARY (CPU-ONLY, $0 GPU) ===", flush=True)
+        for m_name, m_res in out["results"].items():
+            row_str = " | ".join(f"{b}={s['avg_at_k_exact']:.2f}% (t={s['truncation_rate']:.0f}%)" for b, s in sorted(m_res.items()))
+            print(f"  {m_name:<36} | {row_str}", flush=True)
         return
 
     out = run_unified_16k_remote.remote(preset=preset, benchmarks_csv=benchmarks, git_sha=git_sha)
