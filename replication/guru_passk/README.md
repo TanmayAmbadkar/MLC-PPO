@@ -30,7 +30,7 @@ Set `RELEASE_SHA` to that printed commit. Downloading the code does not download
 The `CHECKSUMS.sha256` file covers the release files. The loader verifies the frozen
 input archive and adapter hashes. Adapter files are unmodified originals.
 
-Run the ten CPU-compatible protocol checks before launching cloud work:
+Run the CPU-compatible protocol checks before launching cloud work:
 
 ```bash
 python -m unittest discover -s tests -p 'test_guru_passk*.py' -q

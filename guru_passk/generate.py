@@ -25,8 +25,9 @@ def normalize_cuda_visibility():
 
 
 class Generator:
-    def __init__(self, manifest):
+    def __init__(self, manifest, honor_backend_config=True):
         self.manifest=manifest;self.family=None;self.engine=None;self.adapter_id=0;self.tokenizer=None
+        self.honor_backend_config=honor_backend_config;self.active_draft_method=None
 
     def close(self):
         if self.engine is not None:
@@ -38,10 +39,16 @@ class Generator:
             if torch.cuda.is_initialized():torch.cuda.empty_cache()
 
     def activate(self, family):
-        if self.family==family and self.engine is not None:return 0.
+        cfg=self.manifest['families'][family]
+        speculative=copy.deepcopy(cfg['speculative_config'])
+        backend_path=ROOT/'backends.json'
+        if self.honor_backend_config and backend_path.exists():
+            backend=json.loads(backend_path.read_text()).get(family,{})
+            if backend.get('drafting') is False:speculative=None
+        method=speculative['method'] if speculative else 'none'
+        if self.family==family and self.engine is not None and self.active_draft_method==method:return 0.
         self.close()
         from vllm import LLM
-        cfg=self.manifest['families'][family]
         maximum=cfg['max_num_seqs']*4
         sizes=sorted({n for n in [1,2,4,8,16,24,32,48,64,96,128] if n<=maximum}|{maximum})
         kwargs=dict(model=cfg['model'],revision=cfg['revision'],dtype='bfloat16',
@@ -49,9 +56,10 @@ class Generator:
                     max_model_len=cfg['max_model_len'],max_num_seqs=cfg['max_num_seqs'],
                     max_num_batched_tokens=4096,gpu_memory_utilization=.90 if family=='olmo3' else .85,
                     enable_prefix_caching=True,skip_tokenizer_init=True,seed=self.manifest['seed'],
-                    speculative_config=copy.deepcopy(cfg['speculative_config']),disable_log_stats=False,
+                    speculative_config=speculative,disable_log_stats=False,
                     compilation_config={'cudagraph_capture_sizes':sizes})
         start=time.monotonic();self.engine=LLM(**kwargs);self.family=family
+        self.active_draft_method=method
         from transformers import AutoTokenizer
         self.tokenizer=AutoTokenizer.from_pretrained(cfg['model'],revision=cfg['revision'],local_files_only=True)
         return time.monotonic()-start
@@ -101,7 +109,7 @@ class Generator:
                         'question_id':rows[item['index']]['question_id'],'tokens':tokens,
                         'completion':tokenizer.decode(tokens,skip_special_tokens=True),
                         'finish_reason':result.finish_reason,'completion_tokens':len(tokens),
-                        'draft_method':cfg['speculative_config']['method']})
+                        'draft_method':self.active_draft_method})
                     generated+=len(tokens)
                 write_gzip(path,values);completed.extend(values)
                 print('generated',task['policy'],task['benchmark'],task['id'],len(completed),'/',len(items),flush=True)
@@ -116,6 +124,9 @@ class Generator:
                   'initialization_seconds':initialization,'generation_seconds':generation_seconds,
                   'task_seconds':time.monotonic()-start,'speculative_config':cfg['speculative_config'],
                   'speculative_metrics_cumulative':spec_metrics,'pilot':pilot,'response_cap':cap}
+            info['actual_draft_method']=self.active_draft_method
+            info['draft_methods_present']=sorted({value.get('draft_method','unknown') for value in completed})
+            if self.active_draft_method=='none':info['speculative_config']=None
             (base/'generation.json').write_text(json.dumps(info,indent=2)+'\n')
             return info
         finally:
@@ -149,9 +160,15 @@ def main():
                 task=queue.claim('generate',owner,generator.family)
                 if task is None:break
                 try:
-                    generator.generate(task);queue.finish(task,'generated')
+                    settings_path=ROOT/'scheduler.json'
+                    settings=json.loads(settings_path.read_text()) if settings_path.exists() else {}
+                    if settings.get('mode')=='rolling':
+                        from guru_passk.rolling import RollingGenerator
+                        RollingGenerator(generator,owner,pool_size=int(settings.get('request_pool',128))).run(task)
+                    else:
+                        generator.generate(task);queue.finish(task,'generated')
                 except Exception:
-                    queue.finish(task,'failed_generation',traceback.format_exc());raise
+                    queue.fail_owned_generation(owner,traceback.format_exc());raise
     finally:generator.close()
 
 

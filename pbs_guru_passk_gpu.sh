@@ -14,4 +14,16 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 export NLTK_DATA=/scratch/tsa5252/.conda/envs/grpo_env/nltk_data
 OPTIONS=()
 if [[ "${ROLE:-worker}" == pilot ]];then OPTIONS=(--pilot "${FAMILY:?}");fi
+if [[ "${ROLE:-worker}" == throughput ]];then
+  exec /scratch/tsa5252/.venvs/vllm-pilot/bin/python -m guru_passk.benchmark
+fi
+if [[ "${ROLE:-worker}" == integration ]];then
+  exec /scratch/tsa5252/.venvs/vllm-pilot/bin/python -m guru_passk.rolling_integration
+fi
+if [[ "${ROLE:-worker}" == backends ]];then
+  exec /scratch/tsa5252/.venvs/vllm-pilot/bin/python -m guru_passk.backend_benchmark
+fi
+if [[ "${ROLE:-worker}" == trace ]];then
+  exec /scratch/tsa5252/.venvs/vllm-pilot/bin/python -m guru_passk.trace_replay
+fi
 /scratch/tsa5252/.venvs/vllm-pilot/bin/python -m guru_passk.generate "${OPTIONS[@]}"

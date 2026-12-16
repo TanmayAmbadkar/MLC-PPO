@@ -16,6 +16,7 @@ prepare) MODULE=prepare;;
 score) MODULE=score;;
 controller) MODULE=controller;;
 report) MODULE=report;;
+promote) MODULE=promote_scheduler;;
 *) exit 2;;
 esac
 /scratch/tsa5252/.venvs/vllm-pilot/bin/python -m "guru_passk.$MODULE"

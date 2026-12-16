@@ -70,8 +70,8 @@ def build(destination):
         shutil.copytree(ROOT / package, destination / package, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     (destination / 'tests').mkdir(exist_ok=True)
-    for filename in ['test_guru_passk.py', 'test_guru_passk_replication.py']:
-        shutil.copy2(ROOT / 'tests' / filename, destination / 'tests' / filename)
+    for source in (ROOT / 'tests').glob('test_guru_passk*.py'):
+        shutil.copy2(source, destination / 'tests' / source.name)
     # Only the verifier and pinned vendor/reference code are needed from training.
     target = destination / 'guru_experiment'
     target.mkdir(exist_ok=True)
