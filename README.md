@@ -6,6 +6,8 @@ An experimental RLVR codebase for testing whether lightweight value heads attach
 
 **[Current results report](docs/RESULTS_CURRENT.md) · [Complete results workbook](results/consolidated_2026-12-15/all_results.xlsx) · [All evaluation tables](results/consolidated_2026-12-15/TABLES.md) · [CSV and source evidence](results/consolidated_2026-12-15/README.md)**
 
+The [frozen GURU pass@8 replication kit](replication/guru_passk/README.md) provides a Modal/B200 launcher for the current Qwen3-4B, SmolLM3-3B and OLMo3-7B evaluation matrix. Twenty inference adapters and exact benchmark inputs are available in a private Hugging Face bundle for authorized collaborators; the [release record](replication/guru_passk/release_info.json) pins its commit and confirms remote checkpoint hash verification. No private benchmark questions or model weights are committed here.
+
 ## Method
 
 For a response prefix \(s_t=(x,y_{<t})\), the hidden state **before** token \(y_t\) is consumed is extracted from each transformer layer. A small critic head maps the detached activation to \(V_l(s_t)\). The all-layer baseline and Monte Carlo advantage are
